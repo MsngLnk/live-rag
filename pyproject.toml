@@ -1,0 +1,25 @@
+[project]
+name = "live-rag"
+version = "0.1.0"
+description = "Live Hybrid-RAG"
+readme = "README.md"
+authors = [
+    { name = "Azathoth", email = "imperialbenjie393@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "anyio>=4.16.0",
+    "fastapi>=0.168.4",
+    "fastembed>=0.10.0",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "sqlite-vec>=0.1.9",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[tool.uv]
+package = false
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"

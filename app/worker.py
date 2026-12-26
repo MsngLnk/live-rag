@@ -28,6 +28,7 @@ class CoalescingEmbedWorker:
         self._debounce_seconds = debounce_seconds
         self._pending_tasks: dict[str, asyncio.Task[SyncTelemetry]] = {}
         self._chunk_locks: dict[str, asyncio.Lock] = {}
+        self._bulk_tasks: set[asyncio.Task[None]] = set()
 
     def _get_lock(self, chunk_id: str) -> asyncio.Lock:
         lock = self._chunk_locks.get(chunk_id)
@@ -180,10 +181,54 @@ class CoalescingEmbedWorker:
             agg.vector_drift = round(sum(drifts) / len(drifts), 6)
         return agg
 
+    def enqueue_bulk_ingest(self, doc_id: str, chunk_ids: list[str]) -> None:
+            """Runs zero-debounce, 1-at-a-time background ingestion so live edits never starve."""
+            task = asyncio.create_task(self._run_bulk_ingest(doc_id, chunk_ids))
+            self._bulk_tasks.add(task)
+            task.add_done_callback(self._bulk_tasks.discard)
+
+    async def _run_bulk_ingest(self, doc_id: str, chunk_ids: list[str]) -> None:
+        t0 = time.perf_counter()
+        total = len(chunk_ids)
+        synced = 0
+        skipped = 0
+
+        self._event_bus.publish(
+            "ingest_started",
+            doc_id=doc_id,
+            data={"doc_id": doc_id, "total_chunks": total},
+        )
+
+        try:
+            for cid in chunk_ids:
+                # Yield between chunks so live typing & query requests jump ahead
+                await asyncio.sleep(0)
+                telemetry = await self.sync_chunk_now(cid)
+                synced += telemetry.chunks_reembedded
+                skipped += telemetry.skipped_by_hash + telemetry.skipped_by_version
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Bulk ingest failed for doc %s", doc_id)
+        finally:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._event_bus.publish(
+                "ingest_completed",
+                doc_id=doc_id,
+                data={
+                    "doc_id": doc_id,
+                    "total_chunks": total,
+                    "synced": synced,
+                    "skipped": skipped,
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+
     async def shutdown(self) -> None:
-        tasks = list(self._pending_tasks.values())
+        tasks = list(self._pending_tasks.values()) + list(self._bulk_tasks)
         for t in tasks:
             t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._pending_tasks.clear()
+        self._bulk_tasks.clear()

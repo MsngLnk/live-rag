@@ -14,5 +14,10 @@ class Settings(BaseSettings):
     graph_min_similarity: float = 0.35
     sse_heartbeat_seconds: float = 15.0
     sse_queue_maxsize: int = 256
+    
+    # Document upload & mid-ingest query guardrails
+    max_upload_bytes: int = 15 * 1024 * 1024  # 15 MB
+    upload_max_paragraph_words: int = 350
+    query_max_sync_flush: int = 5
 
     model_config = {"env_prefix": "LIVERAG_"}

@@ -113,6 +113,8 @@ class QueryResponse(BaseModel):
     flush_timed_out: bool = False
     flush_ms: float = 0.0
     search_ms: float = 0.0
+    flush_skipped_bulk: bool = False
+    pending_dirty_chunks: int = 0
 
 
 # --- Real-Time Graph & Data Panel Inspector Schemas ---
@@ -180,3 +182,13 @@ class NodeDetailResponse(BaseModel):
     updated_at: float
     neighbors: list[NeighborDetail] = Field(default_factory=list)
     vector_preview: list[float] = Field(default_factory=list)
+    
+    
+class UploadDocumentResponse(BaseModel):
+    doc_id: str
+    title: str
+    filename: str
+    total_chunks: int
+    ingest_status: Literal["queued"] = "queued"
+    parse_ms: float
+    db_write_ms: float

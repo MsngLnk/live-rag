@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
+import uuid
 
 import sqlite_vec
 
@@ -41,6 +42,11 @@ def _preview(text: str, limit: int = 120) -> str:
     compact = " ".join(text.split())
     return compact if len(compact) <= limit else compact[: limit - 1] + "…"
 
+
+def _slugify(text: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+        return slug[:80] or f"doc-{uuid.uuid4().hex[:6]}"
+    
 
 @dataclass
 class ChunkEmbedTarget:
@@ -188,6 +194,64 @@ class SQLiteRAGStore:
             return inserted
 
     # --- Documents ---
+    def _resolve_unique_doc_id(self, conn: sqlite3.Connection, base_id: str) -> str:
+        slug = _slugify(base_id)
+        candidate = slug
+        suffix = 2
+        while conn.execute("SELECT 1 FROM documents WHERE doc_id = ?", (candidate,)).fetchone():
+            candidate = f"{slug}-{suffix}"
+            suffix += 1
+        return candidate
+
+    def bulk_create_document_with_chunks(
+        self,
+        title: str,
+        blocks: list[tuple[str, str]],
+        requested_doc_id: str | None = None,
+    ) -> tuple[str, list[str], float]:
+        """
+        Atomically creates a document and all parsed cells (text_version=1, embedded_version=0)
+        with initial heading_paths computed inline. Returns (doc_id, chunk_ids, db_write_ms).
+        """
+        t0 = time.perf_counter()
+        now = time.time()
+
+        with self._write_lock, self.connect() as conn:
+            doc_id = self._resolve_unique_doc_id(conn, requested_doc_id or title)
+            conn.execute(
+                "INSERT INTO documents (doc_id, title, updated_at) VALUES (?, ?, ?)",
+                (doc_id, title, now),
+            )
+
+            chunk_ids: list[str] = []
+            rows_to_insert: list[tuple] = []
+            current_heading = ""
+
+            for position, (block_type, content) in enumerate(blocks):
+                chunk_id = f"blk_{uuid.uuid4().hex[:8]}"
+                if block_type == "heading":
+                    current_heading = content.strip()
+                    heading_path = current_heading
+                else:
+                    heading_path = current_heading
+
+                chunk_ids.append(chunk_id)
+                rows_to_insert.append(
+                    (chunk_id, doc_id, block_type, heading_path, content, position, 1, 0, now)
+                )
+
+            conn.executemany(
+                """
+                INSERT INTO chunks (
+                    chunk_id, doc_id, block_type, heading_path, content,
+                    position, text_version, embedded_version, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+
+        db_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return doc_id, chunk_ids, db_ms
 
     def list_documents(self) -> list[dict]:
         with self.connect() as conn:

@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends
 
 from app.config import Settings
 from app.db import SQLiteRAGStore
-from app.dependencies import get_embedder, get_settings, get_store, get_worker
+from app.dependencies import get_embedder, get_event_bus, get_settings, get_store, get_worker
 from app.embedder import Embedder
+from app.events import GraphEventBus
 from app.schemas import QueryRequest, QueryResponse
 from app.worker import CoalescingEmbedWorker
 
@@ -23,27 +24,35 @@ async def query_rag(
     store: SQLiteRAGStore = Depends(get_store),
     embedder: Embedder = Depends(get_embedder),
     worker: CoalescingEmbedWorker = Depends(get_worker),
+    event_bus: GraphEventBus = Depends(get_event_bus),
 ) -> QueryResponse:
-    # 1. Read-your-writes: flush dirty chunks before retrieval (bounded by timeout)
     dirty_ids = await anyio.to_thread.run_sync(store.get_dirty_chunk_ids, payload.doc_id)
     flushed_count = 0
     flush_timed_out = False
+    flush_skipped_bulk = False
     t_flush = time.perf_counter()
 
     if dirty_ids:
-        try:
-            telemetry = await asyncio.wait_for(
-                worker.flush_chunks(dirty_ids),
-                timeout=settings.flush_timeout_seconds,
-            )
-            flushed_count = telemetry.chunks_reembedded
-        except asyncio.TimeoutError:
-            flush_timed_out = True
-            logger.warning("Dirty chunk flush exceeded %.0fms; using raw fallback", settings.flush_timeout_seconds * 1000)
+        if len(dirty_ids) > settings.query_max_sync_flush:
+            # Protect read-your-writes latency during bulk uploads
+            flush_skipped_bulk = True
+        else:
+            try:
+                telemetry = await asyncio.wait_for(
+                    worker.flush_chunks(dirty_ids),
+                    timeout=settings.flush_timeout_seconds,
+                )
+                flushed_count = telemetry.chunks_reembedded
+            except asyncio.TimeoutError:
+                flush_timed_out = True
+                logger.warning(
+                    "Dirty chunk flush exceeded %.0fms; using raw fallback",
+                    settings.flush_timeout_seconds * 1000,
+                )
 
     flush_ms = round((time.perf_counter() - t_flush) * 1000.0, 2)
+    pending_dirty = max(0, len(dirty_ids) - flushed_count)
 
-    # 2. Hybrid Search (sqlite-vec + FTS5 + RRF)
     t_search = time.perf_counter()
     query_vec = await anyio.to_thread.run_sync(embedder.embed_one, payload.query)
     results = await anyio.to_thread.run_sync(
@@ -55,7 +64,6 @@ async def query_rag(
         settings.rrf_k,
     )
 
-    # 3. If flush timed out, inject still-dirty raw blocks so fresh edits are never missed
     if flush_timed_out:
         raw_dirty = await anyio.to_thread.run_sync(store.get_dirty_chunks_raw, payload.doc_id)
         seen = {r.chunk_id for r in results}
@@ -64,13 +72,40 @@ async def query_rag(
                 results.insert(0, item)
 
     search_ms = round((time.perf_counter() - t_search) * 1000.0, 2)
+    final_results = results[: payload.top_k]
 
-    return QueryResponse(
+    response = QueryResponse(
         query=payload.query,
-        results=results[: payload.top_k],
+        results=final_results,
         flushed_dirty_chunks=flushed_count,
         flush_timed_out=flush_timed_out,
+        flush_skipped_bulk=flush_skipped_bulk,
+        pending_dirty_chunks=pending_dirty,
         flush_ms=flush_ms,
         search_ms=search_ms,
     )
-    
+
+    event_bus.publish(
+        "rag_query",
+        doc_id=payload.doc_id,
+        data={
+            "query": payload.query,
+            "flushed_dirty_chunks": flushed_count,
+            "flush_timed_out": flush_timed_out,
+            "flush_skipped_bulk": flush_skipped_bulk,
+            "pending_dirty_chunks": pending_dirty,
+            "flush_ms": flush_ms,
+            "search_ms": search_ms,
+            "matches": [
+                {
+                    "chunk_id": r.chunk_id,
+                    "doc_id": r.doc_id,
+                    "rrf_score": r.rrf_score,
+                    "source": r.source,
+                }
+                for r in final_results
+            ],
+        },
+    )
+
+    return response

@@ -1,9 +1,16 @@
 import time
 import anyio
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, File, status, Form, UploadFile
+
+import re
+from pathlib import Path
+
+from app.config import Settings
+from app.exceptions import FileTooLargeError
+from app.parsers import parse_uploaded_file
 
 from app.db import SQLiteRAGStore
-from app.dependencies import get_event_bus, get_store, get_worker
+from app.dependencies import get_event_bus, get_store, get_worker, get_settings
 from app.events import GraphEventBus
 from app.schemas import (
     ChunkReorderOp,
@@ -15,6 +22,7 @@ from app.schemas import (
     DocumentTitleUpdate,
     MutationResponse,
     SyncTelemetry,
+    UploadDocumentResponse,
 )
 from app.worker import CoalescingEmbedWorker
 
@@ -36,6 +44,67 @@ def create_document(
 ) -> DocumentResponse:
     doc = store.create_document(payload.doc_id, payload.title)
     return DocumentResponse.model_validate(doc)
+
+
+@router.post("/upload", response_model=UploadDocumentResponse, status_code=status.HTTP_201_CREATED)
+async def upload_document(
+    file: UploadFile = File(...),
+    title: str | None = Form(default=None),
+    doc_id: str | None = Form(default=None),
+    settings: Settings = Depends(get_settings),
+    store: SQLiteRAGStore = Depends(get_store),
+    worker: CoalescingEmbedWorker = Depends(get_worker),
+) -> UploadDocumentResponse:
+    filename = file.filename or "untitled.txt"
+
+    # Stream-read with hard cap so oversized uploads fail fast without exhausting RAM
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        buf = await file.read(1024 * 1024)
+        if not buf:
+            break
+        total_bytes += len(buf)
+        if total_bytes > settings.max_upload_bytes:
+            limit_mb = settings.max_upload_bytes // (1024 * 1024)
+            raise FileTooLargeError(f"File exceeds {limit_mb} MB upload limit.")
+        chunks.append(buf)
+    data = b"".join(chunks)
+
+    # Parse off the event loop
+    t_parse = time.perf_counter()
+    parsed = await anyio.to_thread.run_sync(
+        parse_uploaded_file, data, filename, settings.upload_max_paragraph_words
+    )
+    parse_ms = round((time.perf_counter() - t_parse) * 1000.0, 2)
+
+    # Title resolution: explicit form title -> first heading / file metadata -> cleaned filename
+    cleaned_stem = re.sub(r"[-_]+", " ", Path(filename).stem).strip() or "Untitled Document"
+    resolved_title = (
+        (title.strip() if title and title.strip() else None)
+        or parsed.suggested_title
+        or cleaned_stem
+    )
+
+    block_tuples = [(b.block_type, b.content) for b in parsed.blocks]
+    final_doc_id, chunk_ids, db_ms = await anyio.to_thread.run_sync(
+        store.bulk_create_document_with_chunks,
+        resolved_title,
+        block_tuples,
+        doc_id.strip() if doc_id and doc_id.strip() else None,
+    )
+
+    # Kick off 1-at-a-time background ingestion (streams SSE progress immediately)
+    worker.enqueue_bulk_ingest(final_doc_id, chunk_ids)
+
+    return UploadDocumentResponse(
+        doc_id=final_doc_id,
+        title=resolved_title,
+        filename=filename,
+        total_chunks=len(chunk_ids),
+        parse_ms=parse_ms,
+        db_write_ms=db_ms,
+    )
 
 
 @router.get("/{doc_id}/chunks", response_model=list[ChunkResponse])

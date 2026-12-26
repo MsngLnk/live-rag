@@ -3,13 +3,15 @@ import anyio
 from fastapi import APIRouter, Depends, status
 
 from app.db import SQLiteRAGStore
-from app.dependencies import get_store, get_worker
+from app.dependencies import get_event_bus, get_store, get_worker
+from app.events import GraphEventBus
 from app.schemas import (
     ChunkReorderOp,
     ChunkResponse,
     ChunkUpsertOp,
     DocumentCreate,
     DocumentResponse,
+    DocumentSummary,
     DocumentTitleUpdate,
     MutationResponse,
     SyncTelemetry,
@@ -17,6 +19,14 @@ from app.schemas import (
 from app.worker import CoalescingEmbedWorker
 
 router = APIRouter(prefix="/docs", tags=["documents"])
+
+
+@router.get("", response_model=list[DocumentSummary])
+def list_documents(
+    store: SQLiteRAGStore = Depends(get_store),
+) -> list[DocumentSummary]:
+    docs = store.list_documents()
+    return [DocumentSummary.model_validate(d) for d in docs]
 
 
 @router.post("", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
@@ -49,7 +59,7 @@ async def update_title(
     db_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     for cid in affected:
-        worker.schedule(cid)
+        await worker.schedule(cid)
 
     return MutationResponse(
         status="accepted",
@@ -100,7 +110,7 @@ async def upsert_chunk(
         )
 
     for cid in affected:
-        worker.schedule(cid)
+        await worker.schedule(cid)
 
     return MutationResponse(
         status="accepted",
@@ -120,13 +130,27 @@ async def delete_chunk(
     chunk_id: str,
     store: SQLiteRAGStore = Depends(get_store),
     worker: CoalescingEmbedWorker = Depends(get_worker),
+    event_bus: GraphEventBus = Depends(get_event_bus),
 ) -> MutationResponse:
     t0 = time.perf_counter()
-    fanout_ids, total = await anyio.to_thread.run_sync(store.delete_chunk, doc_id, chunk_id)
+    fanout_ids, edges_added, edges_removed, total = await anyio.to_thread.run_sync(
+        store.delete_chunk, doc_id, chunk_id
+    )
     db_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+    event_bus.publish(
+        "chunk_deleted",
+        doc_id=doc_id,
+        data={
+            "chunk_id": chunk_id,
+            "edges_added": [e.model_dump() for e in edges_added],
+            "edges_removed": [e.model_dump() for e in edges_removed],
+            "total_chunks": total,
+        },
+    )
+
     for cid in fanout_ids:
-        worker.schedule(cid)
+        await worker.schedule(cid)
 
     return MutationResponse(
         status="deleted",
@@ -146,14 +170,26 @@ async def reorder_chunks(
     op: ChunkReorderOp,
     store: SQLiteRAGStore = Depends(get_store),
     worker: CoalescingEmbedWorker = Depends(get_worker),
+    event_bus: GraphEventBus = Depends(get_event_bus),
 ) -> MutationResponse:
     t0 = time.perf_counter()
     order_pairs = [(item.chunk_id, item.position) for item in op.order]
-    fanout_ids, total = await anyio.to_thread.run_sync(store.reorder_chunks, doc_id, order_pairs)
+    fanout_ids, nodes, structural_edges, total = await anyio.to_thread.run_sync(
+        store.reorder_chunks, doc_id, order_pairs
+    )
     db_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+    event_bus.publish(
+        "chunks_reordered",
+        doc_id=doc_id,
+        data={
+            "nodes": [n.model_dump() for n in nodes],
+            "structural_edges": [e.model_dump() for e in structural_edges],
+        },
+    )
+
     for cid in fanout_ids:
-        worker.schedule(cid)
+        await worker.schedule(cid)
 
     return MutationResponse(
         status="reordered",
@@ -165,4 +201,3 @@ async def reorder_chunks(
             db_write_ms=db_ms,
         ),
     )
-    

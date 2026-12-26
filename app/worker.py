@@ -8,6 +8,7 @@ import anyio
 
 from app.db import SQLiteRAGStore
 from app.embedder import Embedder
+from app.events import GraphEventBus
 from app.schemas import SyncTelemetry
 
 logger = logging.getLogger(__name__)
@@ -18,14 +19,14 @@ class CoalescingEmbedWorker:
         self,
         store: SQLiteRAGStore,
         embedder: Embedder,
+        event_bus: GraphEventBus,
         debounce_seconds: float = 1.5,
     ) -> None:
         self._store = store
         self._embedder = embedder
+        self._event_bus = event_bus
         self._debounce_seconds = debounce_seconds
-        # Keyed by chunk_id: newer edits cancel & overwrite pending timers
         self._pending_tasks: dict[str, asyncio.Task[SyncTelemetry]] = {}
-        # Per-chunk asyncio lock prevents duplicate concurrent embeds of the same chunk
         self._chunk_locks: dict[str, asyncio.Lock] = {}
 
     def _get_lock(self, chunk_id: str) -> asyncio.Lock:
@@ -35,11 +36,19 @@ class CoalescingEmbedWorker:
             self._chunk_locks[chunk_id] = lock
         return lock
 
-    def schedule(self, chunk_id: str) -> None:
-        """Schedules (or resets) the debounce timer for a single chunk."""
+    async def schedule(self, chunk_id: str) -> None:
+        """Resets debounce timer for chunk_id and immediately broadcasts chunk_dirty."""
         existing = self._pending_tasks.pop(chunk_id, None)
         if existing and not existing.done():
             existing.cancel()
+
+        node = await anyio.to_thread.run_sync(self._store.get_node_summary, chunk_id)
+        if node is not None:
+            self._event_bus.publish(
+                "chunk_dirty",
+                doc_id=node.doc_id,
+                data={"node": node.model_dump()},
+            )
 
         task = asyncio.create_task(self._debounced_run(chunk_id))
         self._pending_tasks[chunk_id] = task
@@ -58,8 +67,6 @@ class CoalescingEmbedWorker:
         return await self.sync_chunk_now(chunk_id)
 
     async def sync_chunk_now(self, chunk_id: str) -> SyncTelemetry:
-        """Immediately embeds & commits a single chunk with hash + monotonic version gating."""
-        # Cancel any sleeping debounce timer for this chunk
         existing = self._pending_tasks.pop(chunk_id, None)
         if existing and not existing.done() and existing is not asyncio.current_task():
             existing.cancel()
@@ -72,45 +79,96 @@ class CoalescingEmbedWorker:
             total = await anyio.to_thread.run_sync(self._store.count_chunks, target.doc_id)
 
             if target.embedded_version >= target.text_version:
-                return SyncTelemetry(total_chunks=total, skipped_by_version=1)
+                telemetry = SyncTelemetry(total_chunks=total, skipped_by_version=1)
+                self._event_bus.publish(
+                    "chunk_skipped",
+                    doc_id=target.doc_id,
+                    data={
+                        "chunk_id": target.chunk_id,
+                        "reason": "version",
+                        "telemetry": telemetry.model_dump(),
+                    },
+                )
+                return telemetry
 
             new_hash = target.payload_hash
             if target.content_hash == new_hash:
                 await anyio.to_thread.run_sync(
                     self._store.mark_hash_unchanged, target.chunk_id, target.text_version
                 )
-                return SyncTelemetry(total_chunks=total, skipped_by_hash=1)
+                node = await anyio.to_thread.run_sync(self._store.get_node_summary, target.chunk_id)
+                telemetry = SyncTelemetry(total_chunks=total, skipped_by_hash=1)
+                self._event_bus.publish(
+                    "chunk_skipped",
+                    doc_id=target.doc_id,
+                    data={
+                        "chunk_id": target.chunk_id,
+                        "reason": "hash",
+                        "node": node.model_dump() if node else None,
+                        "telemetry": telemetry.model_dump(),
+                    },
+                )
+                return telemetry
 
-            # CPU-bound ONNX inference offloaded off the event loop
+            # Signal active embedding for this single node
+            self._event_bus.publish(
+                "chunk_embedding",
+                doc_id=target.doc_id,
+                data={"chunk_id": target.chunk_id, "version": target.text_version},
+            )
+
             t0 = time.perf_counter()
             vector = await anyio.to_thread.run_sync(self._embedder.embed_one, target.embed_payload)
             embed_ms = (time.perf_counter() - t0) * 1000.0
 
-            committed, db_ms = await anyio.to_thread.run_sync(
+            commit = await anyio.to_thread.run_sync(
                 self._store.commit_embedding, target, new_hash, vector
             )
-            if not committed:
-                return SyncTelemetry(
+            if not commit.committed:
+                telemetry = SyncTelemetry(
                     total_chunks=total,
                     skipped_by_version=1,
                     embed_ms=round(embed_ms, 2),
-                    db_write_ms=round(db_ms, 2),
+                    db_write_ms=round(commit.db_ms, 2),
                 )
+                self._event_bus.publish(
+                    "chunk_skipped",
+                    doc_id=target.doc_id,
+                    data={
+                        "chunk_id": target.chunk_id,
+                        "reason": "stale_commit",
+                        "telemetry": telemetry.model_dump(),
+                    },
+                )
+                return telemetry
 
-            return SyncTelemetry(
+            telemetry = SyncTelemetry(
                 chunks_reembedded=1,
                 total_chunks=total,
                 embed_ms=round(embed_ms, 2),
-                db_write_ms=round(db_ms, 2),
+                db_write_ms=round(commit.db_ms, 2),
+                vector_drift=commit.vector_drift,
             )
+            self._event_bus.publish(
+                "chunk_synced",
+                doc_id=target.doc_id,
+                data={
+                    "node": commit.node.model_dump() if commit.node else None,
+                    "edges_added": [e.model_dump() for e in commit.edges_added],
+                    "edges_removed": [e.model_dump() for e in commit.edges_removed],
+                    "vector_drift": commit.vector_drift,
+                    "telemetry": telemetry.model_dump(),
+                },
+            )
+            return telemetry
 
     async def flush_chunks(self, chunk_ids: list[str]) -> SyncTelemetry:
-        """Flushes dirty chunks synchronously (used for read-your-writes queries & blur saves)."""
         agg = SyncTelemetry()
         if not chunk_ids:
             return agg
 
         results = await asyncio.gather(*(self.sync_chunk_now(cid) for cid in chunk_ids))
+        drifts = [r.vector_drift for r in results if r.vector_drift is not None]
         for r in results:
             agg.chunks_reembedded += r.chunks_reembedded
             agg.skipped_by_hash += r.skipped_by_hash
@@ -118,6 +176,8 @@ class CoalescingEmbedWorker:
             agg.embed_ms = round(agg.embed_ms + r.embed_ms, 2)
             agg.db_write_ms = round(agg.db_write_ms + r.db_write_ms, 2)
             agg.total_chunks = max(agg.total_chunks, r.total_chunks)
+        if drifts:
+            agg.vector_drift = round(sum(drifts) / len(drifts), 6)
         return agg
 
     async def shutdown(self) -> None:
@@ -127,4 +187,3 @@ class CoalescingEmbedWorker:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._pending_tasks.clear()
-        

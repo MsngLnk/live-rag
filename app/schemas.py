@@ -26,6 +26,16 @@ class DocumentResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class DocumentSummary(BaseModel):
+    doc_id: str
+    title: str
+    total_chunks: int
+    synced_chunks: int
+    updated_at: float
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 # --- Explicit Block Mutation Ops ---
 
 class ChunkUpsertOp(BaseModel):
@@ -34,7 +44,7 @@ class ChunkUpsertOp(BaseModel):
     content: str
     position: int = Field(..., ge=0)
     version: int = Field(..., ge=1)
-    immediate: bool = False  # Set True on editor blur/explicit save to skip debounce
+    immediate: bool = False
 
 
 class ChunkOrderItem(BaseModel):
@@ -56,6 +66,7 @@ class SyncTelemetry(BaseModel):
     queued_for_embed: int = 0
     embed_ms: float = 0.0
     db_write_ms: float = 0.0
+    vector_drift: float | None = None
 
 
 class MutationResponse(BaseModel):
@@ -102,3 +113,70 @@ class QueryResponse(BaseModel):
     flush_timed_out: bool = False
     flush_ms: float = 0.0
     search_ms: float = 0.0
+
+
+# --- Real-Time Graph & Data Panel Inspector Schemas ---
+
+class SemanticEdge(BaseModel):
+    source_id: str
+    target_id: str
+    score: float
+
+
+class StructuralEdge(BaseModel):
+    source_id: str
+    target_id: str
+    relation: Literal["parent", "next"]
+
+
+class GraphNodeSummary(BaseModel):
+    chunk_id: str
+    doc_id: str
+    block_type: str
+    heading_path: str
+    parent_id: str | None = None
+    prev_id: str | None = None
+    next_id: str | None = None
+    content_preview: str
+    position: int
+    text_version: int
+    embedded_version: int
+    state: Literal["dirty", "synced"]
+
+
+class GraphSnapshotResponse(BaseModel):
+    event_seq: int
+    doc_id: str | None = None
+    nodes: list[GraphNodeSummary] = Field(default_factory=list)
+    semantic_edges: list[SemanticEdge] = Field(default_factory=list)
+    structural_edges: list[StructuralEdge] = Field(default_factory=list)
+
+
+class NeighborDetail(BaseModel):
+    chunk_id: str
+    direction: Literal["outgoing", "incoming"]
+    block_type: str
+    heading_path: str
+    content_preview: str
+    score: float
+
+
+class NodeDetailResponse(BaseModel):
+    chunk_id: str
+    doc_id: str
+    doc_title: str
+    block_type: str
+    heading_path: str
+    parent_id: str | None = None
+    prev_id: str | None = None
+    next_id: str | None = None
+    position: int
+    content: str
+    embed_text: str
+    content_hash: str | None = None
+    text_version: int
+    embedded_version: int
+    state: Literal["dirty", "synced"]
+    updated_at: float
+    neighbors: list[NeighborDetail] = Field(default_factory=list)
+    vector_preview: list[float] = Field(default_factory=list)

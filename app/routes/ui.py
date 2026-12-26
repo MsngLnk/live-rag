@@ -61,6 +61,7 @@ def notebook_page(
 
     initial_state = {
         "activeDocId": active_doc["doc_id"] if active_doc else None,
+        "chunks": chunks,
         "snapshot": snapshot,
     }
 

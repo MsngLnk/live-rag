@@ -1,98 +1,123 @@
-(() => {
-  const stateEl = document.getElementById("initial-state");
-  const initialState = stateEl ? JSON.parse(stateEl.textContent || "{}") : {};
-  const activeDocId = initialState.activeDocId || null;
+import { Editor, Extension } from "https://esm.sh/@tiptap/core@2.27.2?deps=@tiptap/pm@2.27.2";
+import { Plugin, PluginKey } from "https://esm.sh/@tiptap/pm@2.27.2/state";
+import { StarterKit } from "https://esm.sh/@tiptap/starter-kit@2.27.2?deps=@tiptap/core@2.27.2,@tiptap/pm@2.27.2";
+import { Table } from "https://esm.sh/@tiptap/extension-table@2.27.2?deps=@tiptap/core@2.27.2,@tiptap/pm@2.27.2";
+import { TableRow } from "https://esm.sh/@tiptap/extension-table-row@2.27.2?deps=@tiptap/core@2.27.2,@tiptap/pm@2.27.2";
+import { TableHeader } from "https://esm.sh/@tiptap/extension-table-header@2.27.2?deps=@tiptap/core@2.27.2,@tiptap/pm@2.27.2";
+import { TableCell } from "https://esm.sh/@tiptap/extension-table-cell@2.27.2?deps=@tiptap/core@2.27.2,@tiptap/pm@2.27.2";
 
-  // --- Shared Top Bar & Empty State Controls ---
-  const docSwitcher = document.getElementById("doc-switcher");
-  const newDocModal = document.getElementById("new-doc-modal");
-  const newDocForm = document.getElementById("new-doc-form");
-  const newDocTitleInput = document.getElementById("new-doc-title");
+const stateEl = document.getElementById("initial-state");
+const initialState = stateEl ? JSON.parse(stateEl.textContent || "{}") : {};
+const activeDocId = initialState.activeDocId || null;
 
-  if (docSwitcher) {
-    docSwitcher.addEventListener("change", () => {
-      if (docSwitcher.value) {
-        window.location.href = `/?doc_id=${encodeURIComponent(docSwitcher.value)}`;
-      }
-    });
-  }
+// --- Utilities ---
 
-  function openNewDocModal() {
-    if (!newDocModal) return;
-    newDocTitleInput.value = "";
-    newDocModal.showModal();
-    newDocTitleInput.focus();
-  }
+function newChunkId() {
+  return "blk_" + crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+}
 
-  document.getElementById("btn-new-doc")?.addEventListener("click", openNewDocModal);
-  document.getElementById("empty-new-doc")?.addEventListener("click", openNewDocModal);
-  document.getElementById("cancel-new-doc")?.addEventListener("click", () => newDocModal.close());
+function setActivity(text) {
+  const el = document.getElementById("activity-text");
+  if (el) el.textContent = text;
+}
 
-  if (newDocForm) {
-    newDocForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const title = newDocTitleInput.value.trim();
-      if (!title) return;
-      const slug =
-        title
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-|-$/g, "")
-          .slice(0, 64) || `note-${Date.now().toString(36)}`;
+function escapeHtml(str) {
+  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 
-      const res = await fetch("/docs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ doc_id: slug, title }),
-      });
-      if (res.ok) {
-        const doc = await res.json();
-        window.location.href = `/?doc_id=${encodeURIComponent(doc.doc_id)}`;
-      }
-    });
-  }
+// --- Shared Top Bar, Document Switcher, New Doc & Upload ---
 
-  async function handleFileUpload(file) {
-    if (!file) return;
-    setActivity(`Importing "${file.name}"…`);
-    const form = new FormData();
-    form.append("file", file);
+const docSwitcher = document.getElementById("doc-switcher");
+const newDocModal = document.getElementById("new-doc-modal");
+const newDocForm = document.getElementById("new-doc-form");
+const newDocTitleInput = document.getElementById("new-doc-title");
 
-    try {
-      const res = await fetch("/docs/upload", { method: "POST", body: form });
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.detail || "Upload failed");
-        setActivity(data.detail || "Upload failed");
-        return;
-      }
-      window.location.href = `/?doc_id=${encodeURIComponent(data.doc_id)}`;
-    } catch (err) {
-      alert("Upload error: " + err.message);
-    }
-  }
-
-  ["file-upload", "empty-file-upload"].forEach((id) => {
-    const input = document.getElementById(id);
-    if (input) {
-      input.addEventListener("change", () => {
-        if (input.files && input.files[0]) handleFileUpload(input.files[0]);
-        input.value = "";
-      });
+if (docSwitcher) {
+  docSwitcher.addEventListener("change", () => {
+    if (docSwitcher.value) {
+      window.location.href = `/?doc_id=${encodeURIComponent(docSwitcher.value)}`;
     }
   });
+}
 
-  function setActivity(text) {
-    const el = document.getElementById("activity-text");
-    if (el) el.textContent = text;
+function openNewDocModal() {
+  if (!newDocModal) return;
+  newDocTitleInput.value = "";
+  newDocModal.showModal();
+  newDocTitleInput.focus();
+}
+
+document.getElementById("btn-new-doc")?.addEventListener("click", openNewDocModal);
+document.getElementById("empty-new-doc")?.addEventListener("click", openNewDocModal);
+document.getElementById("cancel-new-doc")?.addEventListener("click", () => newDocModal.close());
+
+if (newDocForm) {
+  newDocForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = newDocTitleInput.value.trim();
+    if (!title) return;
+    const slug =
+      title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "")
+        .slice(0, 64) || `doc-${Date.now().toString(36)}`;
+
+    const res = await fetch("/docs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_id: slug, title }),
+    });
+    if (res.ok) {
+      const doc = await res.json();
+      window.location.href = `/?doc_id=${encodeURIComponent(doc.doc_id)}`;
+    }
+  });
+}
+
+async function handleFileUpload(file) {
+  if (!file) return;
+  setActivity(`Uploading "${file.name}"...`);
+  const form = new FormData();
+  form.append("file", file);
+
+  try {
+    const res = await fetch("/docs/upload", { method: "POST", body: form });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || "Upload failed");
+      setActivity(data.detail || "Upload failed");
+      return;
+    }
+    window.location.href = `/?doc_id=${encodeURIComponent(data.doc_id)}`;
+  } catch (err) {
+    alert("Upload error: " + err.message);
+    setActivity("Upload failed");
   }
+}
 
-  if (!activeDocId) return;
+["file-upload", "empty-file-upload"].forEach((id) => {
+  const input = document.getElementById(id);
+  if (input) {
+    input.addEventListener("change", () => {
+      if (input.files && input.files[0]) handleFileUpload(input.files[0]);
+      input.value = "";
+    });
+  }
+});
 
-  // --- Graph State (Preserves Node Coordinates Across Updates) ---
-  const nodeMap = new Map(); // chunk_id -> node object
-  const semanticEdges = new Map(); // "src->tgt" -> { source, target, score, flashUntil }
-  let graphMode = "semantic"; // "semantic" | "structure"
+// Stop here if workspace is empty
+if (activeDocId) {
+  initWorkspace();
+}
+
+function initWorkspace() {
+  // =========================================================================
+  // 1. GRAPH STATE & FORCE-GRAPH INITIALIZATION (Preserved)
+  // =========================================================================
+  const nodeMap = new Map();
+  const semanticEdges = new Map();
+  let graphMode = "semantic";
   let selectedNodeId = null;
   let queryMatchIds = new Set();
   let queryHighlightUntil = 0;
@@ -104,7 +129,7 @@
     nodeMap.set(n.chunk_id, {
       ...n,
       id: n.chunk_id,
-      animState: n.state, // "dirty" | "embedding" | "synced" | "skipped"
+      animState: n.state,
       flashUntil: 0,
       lastDrift: 0,
     });
@@ -119,11 +144,10 @@
     });
   }
 
-  // --- Initialize ForceGraph (Qdrant-style dark network canvas) ---
   const graphContainer = document.getElementById("graph-canvas");
   const graphStage = document.getElementById("graph-stage");
 
-  const graph = ForceGraph()(graphContainer)
+  const graph = window.ForceGraph()(graphContainer)
     .backgroundColor("#080b11")
     .nodeId("id")
     .nodeLabel((n) => `${n.block_type.toUpperCase()} • ${n.content_preview || "(empty)"}`)
@@ -136,9 +160,7 @@
       const now = Date.now();
       const sId = typeof link.source === "object" ? link.source.id : link.source;
       const tId = typeof link.target === "object" ? link.target.id : link.target;
-      if (link.flashUntil && link.flashUntil > now) {
-        return "rgba(56, 189, 248, 0.9)";
-      }
+      if (link.flashUntil && link.flashUntil > now) return "rgba(56, 189, 248, 0.9)";
       if (now < queryHighlightUntil && (queryMatchIds.has(sId) || queryMatchIds.has(tId))) {
         return "rgba(20, 184, 166, 0.85)";
       }
@@ -163,7 +185,6 @@
       const isTable = node.block_type === "table";
       const radius = isHeading ? 7.2 : isTable ? 6.0 : 5.4;
 
-      // 1. Live lifecycle halo / ripple
       if (node.animState === "dirty") {
         const pulse = 1 + 0.35 * Math.sin(now / 170);
         ctx.beginPath();
@@ -190,7 +211,6 @@
         ctx.stroke();
       }
 
-      // 2. Search match ring
       if (now < queryHighlightUntil && queryMatchIds.has(node.id)) {
         ctx.beginPath();
         ctx.arc(node.x, node.y, radius + 4.2, 0, 2 * Math.PI);
@@ -199,7 +219,6 @@
         ctx.stroke();
       }
 
-      // 3. Qdrant-style purple selection ring
       if (node.id === selectedNodeId) {
         ctx.beginPath();
         ctx.arc(node.x, node.y, radius + 3.2, 0, 2 * Math.PI);
@@ -210,15 +229,13 @@
         ctx.stroke();
       }
 
-      // 4. Core node circle (Orange hubs for headings, Teal leaves for text, Blue for tables)
       ctx.beginPath();
       ctx.arc(node.x, node.y, radius, 0, 2 * Math.PI);
       ctx.fillStyle = isHeading ? "#f59e0b" : isTable ? "#60a5fa" : "#14b8a6";
       ctx.fill();
     })
     .onNodeClick((node) => {
-      if (!node) return;
-      selectNode(node.id, true);
+      if (node) selectNode(node.id, true);
     });
 
   function buildLinksForCurrentMode() {
@@ -237,18 +254,14 @@
       return links;
     }
 
-    // Structure / Outline mode derived live from ordered nodes
     const ordered = Array.from(nodeMap.values()).sort((a, b) => a.position - b.position);
-    let currentHeadingId = null;
     for (let i = 0; i < ordered.length; i++) {
       const n = ordered[i];
-      if (n.block_type === "heading") {
-        currentHeadingId = n.id;
-      } else if (currentHeadingId) {
-        links.push({ source: currentHeadingId, target: n.id, score: 0.7 });
+      if (n.parent_id && nodeMap.has(n.parent_id)) {
+        links.push({ source: n.parent_id, target: n.id, score: 0.72 });
       }
       if (i + 1 < ordered.length) {
-        links.push({ source: n.id, target: ordered[i + 1].id, score: 0.4 });
+        links.push({ source: n.id, target: ordered[i + 1].id, score: 0.38 });
       }
     }
     return links;
@@ -259,12 +272,9 @@
       nodes: Array.from(nodeMap.values()),
       links: buildLinksForCurrentMode(),
     });
-    if (reheat) {
-      graph.d3ReheatSimulation();
-    }
+    if (reheat) graph.d3ReheatSimulation();
   }
 
-  // Keep canvas sized cleanly inside the right pane even when inspector opens/closes
   const resizeObserver = new ResizeObserver(() => {
     const rect = graphStage.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
@@ -276,22 +286,22 @@
   refreshGraphData(true);
   setTimeout(() => graph.zoomToFit(350, 40), 400);
 
-  // Periodic gentle repaint while animations are active
   setInterval(() => {
     const now = Date.now();
     let needsRepaint = now < queryHighlightUntil;
     if (!needsRepaint) {
       for (const n of nodeMap.values()) {
-        if (n.animState === "dirty" || n.animState === "embedding" || (n.flashUntil && n.flashUntil > now)) {
+        if (
+          n.animState === "dirty" ||
+          n.animState === "embedding" ||
+          (n.flashUntil && n.flashUntil > now)
+        ) {
           needsRepaint = true;
           break;
         }
       }
     }
-    if (needsRepaint) {
-      // Nudge canvas repaint without disturbing physics
-      graph.nodeColor(graph.nodeColor());
-    }
+    if (needsRepaint) graph.nodeColor(graph.nodeColor());
   }, 60);
 
   document.getElementById("btn-fit-graph")?.addEventListener("click", () => {
@@ -315,10 +325,72 @@
     refreshGraphData(true);
   });
 
-  // --- Qdrant-Style Node JSON Inspector ---
+  // =========================================================================
+  // 2. CANVAS BLOCK HAIRLINE FEEDBACK & NODE JSON INSPECTOR
+  // =========================================================================
+  const syncFadeTimers = new Map();
   const inspectorDrawer = document.getElementById("inspector-drawer");
   const inspectorTitle = document.getElementById("inspector-title");
   const inspectorJson = document.getElementById("inspector-json");
+
+  function findBlockElement(chunkId) {
+    return document.querySelector(
+      `#editor-canvas .ProseMirror > [data-chunk-id="${CSS.escape(chunkId)}"]`
+    );
+  }
+
+  function setBlockSyncState(chunkId, state) {
+    const el = findBlockElement(chunkId);
+    if (!el) return;
+
+    const prevTimer = syncFadeTimers.get(chunkId);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      syncFadeTimers.delete(chunkId);
+    }
+
+    if (!state || state === "idle") {
+      el.removeAttribute("data-sync-state");
+      return;
+    }
+
+    el.setAttribute("data-sync-state", state);
+
+    if (state === "synced") {
+      const t = setTimeout(() => {
+        if (el.getAttribute("data-sync-state") === "synced") {
+          el.removeAttribute("data-sync-state");
+        }
+        syncFadeTimers.delete(chunkId);
+      }, 1200);
+      syncFadeTimers.set(chunkId, t);
+    }
+  }
+
+  function setCanvasSelectedBlock(chunkId, scrollIntoView = false) {
+    document
+      .querySelectorAll('#editor-canvas .ProseMirror > [data-selected="true"]')
+      .forEach((el) => el.removeAttribute("data-selected"));
+
+    if (!chunkId) return;
+    const el = findBlockElement(chunkId);
+    if (el) {
+      el.setAttribute("data-selected", "true");
+      if (scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function highlightCanvasBlock(chunkId) {
+    document
+      .querySelectorAll('#editor-canvas .ProseMirror > [data-highlighted="true"]')
+      .forEach((el) => el.removeAttribute("data-highlighted"));
+
+    const el = findBlockElement(chunkId);
+    if (!el) return;
+    el.setAttribute("data-highlighted", "true");
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => el.removeAttribute("data-highlighted"), 2200);
+  }
 
   function highlightJson(obj) {
     const raw = JSON.stringify(obj, null, 2);
@@ -340,14 +412,9 @@
     );
   }
 
-  async function selectNode(chunkId, scrollToCell = false) {
+  async function selectNode(chunkId, scrollCanvas = false) {
     selectedNodeId = chunkId;
-    document.querySelectorAll(".nb-cell.is-selected").forEach((el) => el.classList.remove("is-selected"));
-    const cellEl = document.querySelector(`.nb-cell[data-chunk-id="${CSS.escape(chunkId)}"]`);
-    if (cellEl) {
-      cellEl.classList.add("is-selected");
-      if (scrollToCell) cellEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
+    setCanvasSelectedBlock(chunkId, scrollCanvas);
 
     const node = nodeMap.get(chunkId);
     if (node && typeof node.x === "number" && typeof node.y === "number") {
@@ -355,8 +422,8 @@
     }
 
     inspectorDrawer.classList.remove("hidden");
-    inspectorTitle.textContent = `Cell ${chunkId}`;
-    inspectorJson.textContent = "Loading…";
+    inspectorTitle.textContent = chunkId;
+    inspectorJson.textContent = "Loading...";
 
     try {
       const res = await fetch(`/graph/nodes/${encodeURIComponent(chunkId)}`);
@@ -364,23 +431,22 @@
       const detail = await res.json();
       inspectorJson.innerHTML = highlightJson(detail);
     } catch {
-      inspectorJson.textContent = "Unable to load details.";
+      inspectorJson.textContent = "Unable to load node details.";
     }
   }
 
   document.getElementById("btn-close-inspector")?.addEventListener("click", () => {
     inspectorDrawer.classList.add("hidden");
     selectedNodeId = null;
-    document.querySelectorAll(".nb-cell.is-selected").forEach((el) => el.classList.remove("is-selected"));
+    setCanvasSelectedBlock(null);
   });
 
   document.getElementById("btn-copy-json")?.addEventListener("click", async () => {
     if (!lastInspectorRawJson) return;
     await navigator.clipboard.writeText(lastInspectorRawJson);
-    setActivity("Copied node JSON to clipboard.");
+    setActivity("Copied node JSON.");
   });
 
-  // --- Sync Summary Counter ---
   function updateSyncSummary() {
     const el = document.getElementById("sync-summary");
     if (!el) return;
@@ -389,54 +455,705 @@
     for (const n of nodeMap.values()) {
       if (n.state === "synced") synced += 1;
     }
-    el.textContent = synced === total ? `${synced}/${total} saved` : `Updating ${synced}/${total}…`;
+    el.textContent =
+      synced === total ? `${synced}/${total} synced` : `Syncing ${synced}/${total}`;
+
+    const opt = docSwitcher?.querySelector(`option[value="${CSS.escape(activeDocId)}"]`);
+    const titleVal = document.getElementById("doc-title-input")?.value?.trim();
+    if (opt && titleVal) opt.textContent = `${titleVal} (${total})`;
   }
 
-  function updateCellStatusUI(chunkId, status, headingPath, serverVersion) {
-    const cellEl = document.querySelector(`.nb-cell[data-chunk-id="${CSS.escape(chunkId)}"]`);
-    if (!cellEl) return;
+  // =========================================================================
+  // 3. MARKDOWN <-> PROSEMIRROR CONVERSION (Editable Uploads & Authored Docs)
+  // =========================================================================
+  function parseInlineMarkdown(text) {
+    if (!text) return [];
+    const nodes = [];
+    const lines = text.split("\n");
 
-    if (typeof serverVersion === "number") {
-      const current = Number(cellEl.dataset.version || 1);
-      if (serverVersion > current) cellEl.dataset.version = String(serverVersion);
+    lines.forEach((line, lineIdx) => {
+      if (lineIdx > 0) nodes.push({ type: "hardBreak" });
+      if (!line) return;
+
+      const tokenRe = /(\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*)/g;
+      let lastIndex = 0;
+      let match;
+
+      while ((match = tokenRe.exec(line)) !== null) {
+        if (match.index > lastIndex) {
+          nodes.push({ type: "text", text: line.slice(lastIndex, match.index) });
+        }
+        const tok = match[0];
+        if (tok.startsWith("***") && tok.endsWith("***")) {
+          nodes.push({
+            type: "text",
+            text: tok.slice(3, -3),
+            marks: [{ type: "bold" }, { type: "italic" }],
+          });
+        } else if (tok.startsWith("**") && tok.endsWith("**")) {
+          nodes.push({
+            type: "text",
+            text: tok.slice(2, -2),
+            marks: [{ type: "bold" }],
+          });
+        } else if (tok.startsWith("*") && tok.endsWith("*")) {
+          nodes.push({
+            type: "text",
+            text: tok.slice(1, -1),
+            marks: [{ type: "italic" }],
+          });
+        }
+        lastIndex = tokenRe.lastIndex;
+      }
+
+      if (lastIndex < line.length) {
+        nodes.push({ type: "text", text: line.slice(lastIndex) });
+      }
+    });
+
+    return nodes;
+  }
+
+  function parseMarkdownPipeTable(content, chunkId) {
+    const rawLines = content
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (rawLines.length < 2) return null;
+
+    const splitRow = (line) => {
+      const inner = line.replace(/^\|/, "").replace(/\|$/, "");
+      return inner.split(/(?<!\\)\|/).map((c) => c.replace(/\\\|/g, "|").trim());
+    };
+
+    const rows = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const cells = splitRow(rawLines[i]);
+      const isDivider = cells.every((c) => /^:?-{2,}:?$/.test(c));
+      if (i === 1 && isDivider) continue;
+      rows.push(cells);
     }
 
-    const dot = cellEl.querySelector(".cell-dot");
-    const stateText = cellEl.querySelector(".cell-state-text");
-    if (dot) {
-      dot.classList.remove("dot-synced", "dot-dirty", "dot-embedding");
-      dot.classList.add(`dot-${status}`);
+    if (rows.length < 1) return null;
+    const colCount = Math.max(...rows.map((r) => r.length));
+    if (colCount < 1) return null;
+
+    const tableRows = rows.map((cells, rowIdx) => {
+      const cellType = rowIdx === 0 ? "tableHeader" : "tableCell";
+      const padded = [...cells, ...Array(Math.max(0, colCount - cells.length)).fill("")];
+      return {
+        type: "tableRow",
+        content: padded.map((cellText) => ({
+          type: cellType,
+          content: [
+            {
+              type: "paragraph",
+              content: parseInlineMarkdown(cellText),
+            },
+          ],
+        })),
+      };
+    });
+
+    return {
+      type: "table",
+      attrs: { chunkId },
+      content: tableRows,
+    };
+  }
+
+  function chunksToProseMirrorDoc(chunks) {
+    if (!chunks || chunks.length === 0) {
+      return {
+        type: "doc",
+        content: [{ type: "paragraph", attrs: { chunkId: newChunkId() } }],
+      };
     }
-    if (stateText) {
-      stateText.textContent =
-        status === "synced" ? "Saved" : status === "embedding" ? "Updating…" : "Editing…";
+
+    const contentNodes = chunks.map((c) => {
+      const raw = c.content || "";
+
+      if (c.block_type === "heading") {
+        const m = raw.trim().match(/^(#{1,6})\s+(.*)$/);
+        const level = m ? Math.min(3, m[1].length) : 2;
+        const text = m ? m[2] : raw.trim();
+        return {
+          type: "heading",
+          attrs: { level, chunkId: c.chunk_id },
+          content: parseInlineMarkdown(text),
+        };
+      }
+
+      if (c.block_type === "table") {
+        const tbl = parseMarkdownPipeTable(raw, c.chunk_id);
+        if (tbl) return tbl;
+      }
+
+      const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+      if (lines.length > 0 && lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
+        return {
+          type: "bulletList",
+          attrs: { chunkId: c.chunk_id },
+          content: lines.map((l) => ({
+            type: "listItem",
+            content: [
+              {
+                type: "paragraph",
+                content: parseInlineMarkdown(l.trim().replace(/^[-*]\s+/, "")),
+              },
+            ],
+          })),
+        };
+      }
+
+      if (lines.length > 0 && lines.every((l) => /^\d+\.\s+/.test(l.trim()))) {
+        return {
+          type: "orderedList",
+          attrs: { chunkId: c.chunk_id },
+          content: lines.map((l) => ({
+            type: "listItem",
+            content: [
+              {
+                type: "paragraph",
+                content: parseInlineMarkdown(l.trim().replace(/^\d+\.\s+/, "")),
+              },
+            ],
+          })),
+        };
+      }
+
+      return {
+        type: "paragraph",
+        attrs: { chunkId: c.chunk_id },
+        content: parseInlineMarkdown(raw),
+      };
+    });
+
+    return { type: "doc", content: contentNodes };
+  }
+
+  function serializeInlineNode(parentNode) {
+    let out = "";
+    parentNode.forEach((child) => {
+      if (child.type.name === "hardBreak") {
+        out += "\n";
+        return;
+      }
+      if (!child.isText) return;
+
+      let text = child.text || "";
+      const hasBold = child.marks.some((m) => m.type.name === "bold");
+      const hasItalic = child.marks.some((m) => m.type.name === "italic");
+
+      if (hasBold && hasItalic) text = `***${text}***`;
+      else if (hasBold) text = `**${text}**`;
+      else if (hasItalic) text = `*${text}*`;
+
+      out += text;
+    });
+    return out;
+  }
+
+  function serializeTableNode(tableNode) {
+    const grid = [];
+    let hasAnyText = false;
+
+    tableNode.forEach((rowNode) => {
+      const rowCells = [];
+      rowNode.forEach((cellNode) => {
+        const parts = [];
+        cellNode.forEach((inner) => {
+          const t = serializeInlineNode(inner).trim();
+          if (t) parts.push(t);
+        });
+        const cellText = parts.join(" ").replace(/\|/g, "\\|").replace(/\n+/g, " ");
+        if (cellText) hasAnyText = true;
+        rowCells.push(cellText);
+      });
+      if (rowCells.length > 0) grid.push(rowCells);
+    });
+
+    if (!hasAnyText || grid.length === 0) return "";
+    const colCount = Math.max(...grid.map((r) => r.length));
+    const padded = grid.map((r) => [...r, ...Array(Math.max(0, colCount - r.length)).fill("")]);
+    const header = "| " + padded[0].join(" | ") + " |";
+    const divider = "| " + Array(colCount).fill("---").join(" | ") + " |";
+    const body = padded.slice(1).map((r) => "| " + r.join(" | ") + " |");
+    return [header, divider, ...body].join("\n");
+  }
+
+  function serializeTopLevelNode(node) {
+    const typeName = node.type.name;
+
+    if (typeName === "heading") {
+      const level = Math.min(3, Math.max(1, node.attrs.level || 2));
+      const text = serializeInlineNode(node).trim();
+      return {
+        blockType: "heading",
+        content: text ? `${"#".repeat(level)} ${text}` : "",
+      };
     }
-    if (typeof headingPath === "string") {
-      const secEl = cellEl.querySelector(".cell-section");
-      if (secEl) secEl.textContent = cellEl.dataset.blockType === "heading" ? "" : headingPath;
+
+    if (typeName === "table") {
+      return {
+        blockType: "table",
+        content: serializeTableNode(node),
+      };
+    }
+
+    if (typeName === "bulletList" || typeName === "orderedList") {
+      const lines = [];
+      let idx = 1;
+      node.forEach((listItem) => {
+        const itemParts = [];
+        listItem.forEach((inner) => {
+          const t = serializeInlineNode(inner).trim();
+          if (t) itemParts.push(t);
+        });
+        const merged = itemParts.join(" ");
+        if (merged) {
+          lines.push(typeName === "bulletList" ? `- ${merged}` : `${idx}. ${merged}`);
+          idx += 1;
+        }
+      });
+      return {
+        blockType: "paragraph",
+        content: lines.join("\n"),
+      };
+    }
+
+    return {
+      blockType: "paragraph",
+      content: serializeInlineNode(node).trim(),
+    };
+  }
+
+  // =========================================================================
+  // 4. UNIQUE CHUNK ID PROSEMIRROR PLUGIN (Guarantees O(Δ) Identity)
+  // =========================================================================
+  const TOP_BLOCK_TYPES = ["heading", "paragraph", "bulletList", "orderedList", "table"];
+
+  const ChunkIdExtension = Extension.create({
+    name: "chunkId",
+
+    addGlobalAttributes() {
+      return [
+        {
+          types: TOP_BLOCK_TYPES,
+          attributes: {
+            chunkId: {
+              default: null,
+              parseHTML: (el) => el.getAttribute("data-chunk-id"),
+              renderHTML: (attrs) => (attrs.chunkId ? { "data-chunk-id": attrs.chunkId } : {}),
+            },
+          },
+        },
+      ];
+    },
+
+    addProseMirrorPlugins() {
+      const key = new PluginKey("uniqueChunkId");
+      return [
+        new Plugin({
+          key,
+          appendTransaction(transactions, _oldState, newState) {
+            if (!transactions.some((tr) => tr.docChanged)) return null;
+
+            const tr = newState.tr;
+            const seen = new Set();
+            let modified = false;
+
+            newState.doc.forEach((node, pos) => {
+              if (!TOP_BLOCK_TYPES.includes(node.type.name)) return;
+
+              let cid = node.attrs.chunkId;
+
+              // If user wrapped an existing paragraph into a list, hoist its chunkId
+              if (!cid && (node.type.name === "bulletList" || node.type.name === "orderedList")) {
+                node.descendants((child) => {
+                  if (!cid && child.attrs?.chunkId) {
+                    cid = child.attrs.chunkId;
+                    return false;
+                  }
+                });
+              }
+
+              if (!cid || seen.has(cid)) {
+                cid = newChunkId();
+              }
+              seen.add(cid);
+
+              if (node.attrs.chunkId !== cid) {
+                tr.setNodeMarkup(pos, undefined, { ...node.attrs, chunkId: cid });
+                modified = true;
+              }
+
+              // Ensure nested nodes (inside lists or tables) never carry a top-level chunkId
+              node.descendants((child, relPos) => {
+                if (child.attrs && child.attrs.chunkId) {
+                  tr.setNodeMarkup(pos + 1 + relPos, undefined, {
+                    ...child.attrs,
+                    chunkId: null,
+                  });
+                  modified = true;
+                }
+              });
+            });
+
+            if (!modified) return null;
+            tr.setMeta("addToHistory", false);
+            return tr;
+          },
+        }),
+      ];
+    },
+  });
+
+  // =========================================================================
+  // 5. TIPTAP CANVAS + O(Δ) DELTA SYNC ENGINE
+  // =========================================================================
+  const syncedBlocks = new Map(); // chunkId -> { blockType, content, position }
+  const chunkVersions = new Map(); // chunkId -> monotonic integer version
+  const pendingPutTimers = new Map();
+  let reorderTimer = null;
+
+  for (const c of initialState.chunks || []) {
+    syncedBlocks.set(c.chunk_id, {
+      blockType: c.block_type,
+      content: c.content,
+      position: c.position,
+    });
+    chunkVersions.set(c.chunk_id, Number(c.text_version || 1));
+  }
+
+  function extractNonEmptyBlocks(doc) {
+    const blocks = [];
+    let position = 0;
+    doc.forEach((node) => {
+      const chunkId = node.attrs?.chunkId;
+      if (!chunkId) return;
+      const { blockType, content } = serializeTopLevelNode(node);
+      if (!content) return;
+      blocks.push({ chunkId, blockType, content, position });
+      position += 1;
+    });
+    return blocks;
+  }
+
+  async function sendPutChunk(block, immediate = false) {
+    const existingTimer = pendingPutTimers.get(block.chunkId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      pendingPutTimers.delete(block.chunkId);
+    }
+
+    const nextVersion = (chunkVersions.get(block.chunkId) || 0) + 1;
+    chunkVersions.set(block.chunkId, nextVersion);
+    setBlockSyncState(block.chunkId, immediate ? "embedding" : "dirty");
+
+    await fetch(`/docs/${encodeURIComponent(activeDocId)}/chunks`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chunk_id: block.chunkId,
+        block_type: block.blockType,
+        content: block.content,
+        position: block.position,
+        version: nextVersion,
+        immediate,
+      }),
+    });
+  }
+
+  function schedulePutChunk(block) {
+    const prev = pendingPutTimers.get(block.chunkId);
+    if (prev) clearTimeout(prev);
+    setBlockSyncState(block.chunkId, "dirty");
+
+    const timer = setTimeout(() => {
+      pendingPutTimers.delete(block.chunkId);
+      sendPutChunk(block, false);
+    }, 350);
+    pendingPutTimers.set(block.chunkId, timer);
+  }
+
+  function scheduleReorder(editorInstance) {
+    if (reorderTimer) clearTimeout(reorderTimer);
+    reorderTimer = setTimeout(async () => {
+      reorderTimer = null;
+      const current = extractNonEmptyBlocks(editorInstance.state.doc);
+      const order = current
+        .filter((b) => syncedBlocks.has(b.chunkId))
+        .map((b) => ({ chunk_id: b.chunkId, position: b.position }));
+      if (order.length === 0) return;
+
+      await fetch(`/docs/${encodeURIComponent(activeDocId)}/reorder`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order }),
+      });
+    }, 550);
+  }
+
+  function diffAndSyncDocument(editorInstance) {
+    const currList = extractNonEmptyBlocks(editorInstance.state.doc);
+    const currMap = new Map(currList.map((b) => [b.chunkId, b]));
+
+    const prevOrder = Array.from(syncedBlocks.entries())
+      .sort((a, b) => a[1].position - b[1].position)
+      .map(([id]) => id);
+
+    // 1. Deleted or emptied blocks -> DELETE
+    for (const oldId of prevOrder) {
+      if (!currMap.has(oldId)) {
+        const t = pendingPutTimers.get(oldId);
+        if (t) {
+          clearTimeout(t);
+          pendingPutTimers.delete(oldId);
+        }
+        syncedBlocks.delete(oldId);
+        fetch(`/docs/${encodeURIComponent(activeDocId)}/chunks/${encodeURIComponent(oldId)}`, {
+          method: "DELETE",
+        });
+      }
+    }
+
+    // 2. Changed or new blocks -> debounced single-chunk PUT
+    let positionShifted = false;
+    for (const block of currList) {
+      const prev = syncedBlocks.get(block.chunkId);
+      const changed = !prev || prev.content !== block.content || prev.blockType !== block.blockType;
+
+      if (prev && prev.position !== block.position) {
+        positionShifted = true;
+      }
+
+      syncedBlocks.set(block.chunkId, {
+        blockType: block.blockType,
+        content: block.content,
+        position: block.position,
+      });
+
+      if (changed) {
+        schedulePutChunk(block);
+      }
+    }
+
+    // 3. Position changes -> lightweight metadata-only reorder
+    if (positionShifted) {
+      scheduleReorder(editorInstance);
+    }
+
+    updateEmptyDocPlaceholder(editorInstance);
+  }
+
+  function updateEmptyDocPlaceholder(editorInstance) {
+    const firstP = document.querySelector("#editor-canvas .ProseMirror > p:first-child");
+    if (!firstP) return;
+    const isCompletelyEmpty =
+      editorInstance.state.doc.childCount === 1 && editorInstance.getText().trim().length === 0;
+    firstP.classList.toggle("is-empty-doc", isCompletelyEmpty);
+  }
+
+  function getActiveTopBlockId(editorInstance) {
+    const { $from } = editorInstance.state.selection;
+    if ($from.depth >= 1) {
+      return $from.node(1)?.attrs?.chunkId || null;
+    }
+    return null;
+  }
+
+  const editor = new Editor({
+    element: document.getElementById("editor-canvas"),
+    extensions: [
+      StarterKit.configure({
+        heading: { levels: [1, 2, 3] },
+        codeBlock: false,
+        blockquote: false,
+        horizontalRule: false,
+      }),
+      Table.configure({ resizable: false }),
+      TableRow,
+      TableHeader,
+      TableCell,
+      ChunkIdExtension,
+    ],
+    content: chunksToProseMirrorDoc(initialState.chunks || []),
+    onCreate({ editor: ed }) {
+      updateEmptyDocPlaceholder(ed);
+      // Mark any currently dirty chunks from an active upload ingest
+      for (const n of nodeMap.values()) {
+        if (n.state === "dirty") setBlockSyncState(n.chunk_id, "dirty");
+      }
+    },
+    onUpdate({ editor: ed }) {
+      diffAndSyncDocument(ed);
+      updateToolbarState(ed);
+    },
+    onSelectionUpdate({ editor: ed }) {
+      updateToolbarState(ed);
+      const cid = getActiveTopBlockId(ed);
+      if (cid && nodeMap.has(cid)) {
+        selectedNodeId = cid;
+        setCanvasSelectedBlock(cid, false);
+      }
+    },
+  });
+
+  // Ctrl+S / Cmd+S immediately flushes the currently focused block
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      const cid = getActiveTopBlockId(editor);
+      if (!cid) return;
+      const blocks = extractNonEmptyBlocks(editor.state.doc);
+      const activeBlock = blocks.find((b) => b.chunkId === cid);
+      if (activeBlock) sendPutChunk(activeBlock, true);
+    }
+  });
+
+  // =========================================================================
+  // 6. TOOLBAR & CONTEXTUAL TABLE CONTROLS
+  // =========================================================================
+  const toolbarEl = document.getElementById("editor-toolbar");
+  const tableToolbarEl = document.getElementById("table-toolbar");
+
+  function updateToolbarState(ed) {
+    const setActive = (cmd, active) => {
+      const btn = toolbarEl?.querySelector(`[data-cmd="${cmd}"]`);
+      if (btn) btn.classList.toggle("is-active", Boolean(active));
+    };
+
+    setActive("h1", ed.isActive("heading", { level: 1 }));
+    setActive("h2", ed.isActive("heading", { level: 2 }));
+    setActive("h3", ed.isActive("heading", { level: 3 }));
+    setActive("bold", ed.isActive("bold"));
+    setActive("italic", ed.isActive("italic"));
+    setActive("bulletList", ed.isActive("bulletList"));
+    setActive("orderedList", ed.isActive("orderedList"));
+    setActive("table", ed.isActive("table"));
+
+    const undoBtn = toolbarEl?.querySelector('[data-cmd="undo"]');
+    const redoBtn = toolbarEl?.querySelector('[data-cmd="redo"]');
+    if (undoBtn) undoBtn.disabled = !ed.can().undo();
+    if (redoBtn) redoBtn.disabled = !ed.can().redo();
+
+    if (tableToolbarEl) {
+      tableToolbarEl.classList.toggle("hidden", !ed.isActive("table"));
     }
   }
 
-  // --- Real-Time SSE Subscription ---
-  const sseIndicator = document.getElementById("sse-indicator");
+  toolbarEl?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-cmd]");
+    if (!btn) return;
+    const cmd = btn.dataset.cmd;
+    const chain = editor.chain().focus();
+
+    switch (cmd) {
+      case "h1":
+        chain.toggleHeading({ level: 1 }).run();
+        break;
+      case "h2":
+        chain.toggleHeading({ level: 2 }).run();
+        break;
+      case "h3":
+        chain.toggleHeading({ level: 3 }).run();
+        break;
+      case "bold":
+        chain.toggleBold().run();
+        break;
+      case "italic":
+        chain.toggleItalic().run();
+        break;
+      case "bulletList":
+        chain.toggleBulletList().run();
+        break;
+      case "orderedList":
+        chain.toggleOrderedList().run();
+        break;
+      case "table":
+        chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
+        break;
+      case "undo":
+        chain.undo().run();
+        break;
+      case "redo":
+        chain.redo().run();
+        break;
+    }
+    updateToolbarState(editor);
+  });
+
+  tableToolbarEl?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-table-cmd]");
+    if (!btn) return;
+    const cmd = btn.dataset.tableCmd;
+    const chain = editor.chain().focus();
+
+    if (typeof chain[cmd] === "function") {
+      chain[cmd]().run();
+      updateToolbarState(editor);
+    }
+  });
+
+  updateToolbarState(editor);
+
+  // Inline Document Title Update
+  const titleInput = document.getElementById("doc-title-input");
+  if (titleInput) {
+    let lastTitle = titleInput.value.trim();
+    async function saveTitle() {
+      const next = titleInput.value.trim();
+      if (!next || next === lastTitle) return;
+      lastTitle = next;
+      const res = await fetch(`/docs/${encodeURIComponent(activeDocId)}/title`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: next }),
+      });
+      if (res.ok) {
+        document.title = `${next} — Live RAG`;
+        updateSyncSummary();
+      }
+    }
+    titleInput.addEventListener("blur", saveTitle);
+    titleInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        titleInput.blur();
+      }
+    });
+  }
+
+  // =========================================================================
+  // 7. REAL-TIME SSE SUBSCRIPTION
+  // =========================================================================
+  const sseStatus = document.getElementById("sse-status");
   const evtSource = new EventSource(`/events?doc_id=${encodeURIComponent(activeDocId)}`);
 
   evtSource.onopen = () => {
-    if (sseIndicator) {
-      sseIndicator.textContent = "Live";
-      sseIndicator.classList.remove("offline");
+    if (sseStatus) {
+      sseStatus.textContent = "Connected";
+      sseStatus.classList.remove("offline");
     }
   };
 
   evtSource.onerror = () => {
-    if (sseIndicator) {
-      sseIndicator.textContent = "Reconnecting";
-      sseIndicator.classList.add("offline");
+    if (sseStatus) {
+      sseStatus.textContent = "Reconnecting";
+      sseStatus.classList.add("offline");
     }
   };
 
   function upsertNodeInMap(nodeData, animState) {
     if (!nodeData) return;
+    if (typeof nodeData.text_version === "number") {
+      const curVer = chunkVersions.get(nodeData.chunk_id) || 0;
+      if (nodeData.text_version > curVer) {
+        chunkVersions.set(nodeData.chunk_id, nodeData.text_version);
+      }
+    }
+
     const existing = nodeMap.get(nodeData.chunk_id);
     if (existing) {
       Object.assign(existing, nodeData, { id: nodeData.chunk_id, animState });
@@ -456,18 +1173,18 @@
     if (!data.node) return;
     const isNew = !nodeMap.has(data.node.chunk_id);
     upsertNodeInMap(data.node, "dirty");
-    updateCellStatusUI(data.node.chunk_id, "dirty", data.node.heading_path, data.node.text_version);
+    setBlockSyncState(data.node.chunk_id, "dirty");
     updateSyncSummary();
     if (isNew) refreshGraphData(true);
-    setActivity(`Queued change for ${data.node.chunk_id}…`);
+    setActivity(`Queued ${data.node.chunk_id}...`);
   });
 
   evtSource.addEventListener("chunk_embedding", (ev) => {
     const { data } = JSON.parse(ev.data);
     const node = nodeMap.get(data.chunk_id);
     if (node) node.animState = "embedding";
-    updateCellStatusUI(data.chunk_id, "embedding");
-    setActivity(`Updating ${data.chunk_id}…`);
+    setBlockSyncState(data.chunk_id, "embedding");
+    setActivity(`Embedding ${data.chunk_id}...`);
   });
 
   evtSource.addEventListener("chunk_synced", (ev) => {
@@ -480,7 +1197,7 @@
         n.flashUntil = now + 1600;
         n.lastDrift = data.vector_drift || 0;
       }
-      updateCellStatusUI(data.node.chunk_id, "synced", data.node.heading_path, data.node.text_version);
+      setBlockSyncState(data.node.chunk_id, "synced");
     }
 
     for (const e of data.edges_removed || []) {
@@ -501,9 +1218,9 @@
 
     const tel = data.telemetry || {};
     const driftTxt =
-      typeof data.vector_drift === "number" ? ` · shift ${data.vector_drift.toFixed(2)}` : "";
+      typeof data.vector_drift === "number" ? ` · drift ${data.vector_drift.toFixed(2)}` : "";
     setActivity(
-      `Updated 1 of ${tel.total_chunks || nodeMap.size} cells in ${tel.embed_ms || 0}ms${driftTxt}`
+      `Synced 1/${tel.total_chunks || nodeMap.size} in ${tel.embed_ms || 0}ms${driftTxt}`
     );
 
     if (selectedNodeId && data.node && selectedNodeId === data.node.chunk_id) {
@@ -519,10 +1236,10 @@
       node.animState = "skipped";
       node.flashUntil = Date.now() + 900;
     }
-    updateCellStatusUI(data.chunk_id, "synced", data.node?.heading_path, data.node?.text_version);
+    setBlockSyncState(data.chunk_id, "idle");
     updateSyncSummary();
     if (data.reason === "hash") {
-      setActivity(`No text change in ${data.chunk_id} — skipped update`);
+      setActivity(`Unchanged text in ${data.chunk_id} — embed skipped`);
     }
   });
 
@@ -552,26 +1269,25 @@
     }
     refreshGraphData(true);
     updateSyncSummary();
-    setActivity(`Removed cell ${data.chunk_id}`);
+    setActivity(`Deleted ${data.chunk_id}`);
   });
 
   evtSource.addEventListener("chunks_reordered", (ev) => {
     const { data } = JSON.parse(ev.data);
     for (const n of data.nodes || []) {
       upsertNodeInMap(n, n.state);
-      updateCellStatusUI(n.chunk_id, n.state, n.heading_path, n.text_version);
     }
     if (graphMode === "structure") refreshGraphData(true);
   });
 
   evtSource.addEventListener("ingest_started", (ev) => {
     const { data } = JSON.parse(ev.data);
-    setActivity(`Processing ${data.total_chunks} imported cells live…`);
+    setActivity(`Indexing ${data.total_chunks} uploaded chunks...`);
   });
 
   evtSource.addEventListener("ingest_completed", (ev) => {
     const { data } = JSON.parse(ev.data);
-    setActivity(`Finished importing ${data.synced}/${data.total_chunks} cells in ${data.elapsed_ms}ms`);
+    setActivity(`Indexed ${data.synced}/${data.total_chunks} chunks in ${data.elapsed_ms}ms`);
     setTimeout(() => graph.zoomToFit(350, 40), 250);
   });
 
@@ -581,242 +1297,20 @@
     queryHighlightUntil = Date.now() + 4500;
   });
 
-  // --- LEFT PANE: Jupyter Notebook Cell Editing ---
-  const cellList = document.getElementById("cell-list");
-  const typingTimers = new Map();
-
-  function autoSize(textarea) {
-    textarea.style.height = "auto";
-    textarea.style.height = Math.max(32, textarea.scrollHeight) + "px";
-  }
-
-  function renumberCells() {
-    const cells = cellList.querySelectorAll(".nb-cell");
-    cells.forEach((cell, idx) => {
-      cell.dataset.position = String(idx);
-      const idxEl = cell.querySelector(".cell-index");
-      if (idxEl) idxEl.textContent = `[${idx + 1}]`;
-    });
-  }
-
-  async function saveCell(cellEl, immediate = false) {
-    const chunkId = cellEl.dataset.chunkId;
-    const existingTimer = typingTimers.get(chunkId);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
-      typingTimers.delete(chunkId);
-    }
-
-    const nextVersion = Number(cellEl.dataset.version || 0) + 1;
-    cellEl.dataset.version = String(nextVersion);
-
-    const blockType = cellEl.querySelector(".cell-type-select").value;
-    const content = cellEl.querySelector(".cell-input").value;
-    const position = Number(cellEl.dataset.position || 0);
-
-    updateCellStatusUI(chunkId, immediate ? "embedding" : "dirty");
-
-    await fetch(`/docs/${encodeURIComponent(activeDocId)}/chunks`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chunk_id: chunkId,
-        block_type: blockType,
-        content,
-        position,
-        version: nextVersion,
-        immediate,
-      }),
-    });
-  }
-
-  function scheduleCellSave(cellEl) {
-    const chunkId = cellEl.dataset.chunkId;
-    const prev = typingTimers.get(chunkId);
-    if (prev) clearTimeout(prev);
-    updateCellStatusUI(chunkId, "dirty");
-    const timer = setTimeout(() => saveCell(cellEl, false), 300);
-    typingTimers.set(chunkId, timer);
-  }
-
-  async function commitReorder() {
-    renumberCells();
-    const order = Array.from(cellList.querySelectorAll(".nb-cell")).map((el, idx) => ({
-      chunk_id: el.dataset.chunkId,
-      position: idx,
-    }));
-    await fetch(`/docs/${encodeURIComponent(activeDocId)}/reorder`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ order }),
-    });
-  }
-
-  function bindCell(cellEl) {
-    const textarea = cellEl.querySelector(".cell-input");
-    const typeSelect = cellEl.querySelector(".cell-type-select");
-
-    autoSize(textarea);
-
-    textarea.addEventListener("input", () => {
-      autoSize(textarea);
-      scheduleCellSave(cellEl);
-    });
-
-    textarea.addEventListener("focus", () => {
-      const cid = cellEl.dataset.chunkId;
-      if (nodeMap.has(cid)) {
-        selectedNodeId = cid;
-        document.querySelectorAll(".nb-cell.is-selected").forEach((el) => el.classList.remove("is-selected"));
-        cellEl.classList.add("is-selected");
-      }
-    });
-
-    // Classic Jupyter shortcut: Shift + Enter updates immediately
-    textarea.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && e.shiftKey) {
-        e.preventDefault();
-        saveCell(cellEl, true);
-      }
-    });
-
-    typeSelect.addEventListener("change", () => {
-      const nextType = typeSelect.value;
-      cellEl.dataset.blockType = nextType;
-      cellEl.classList.remove("type-heading", "type-paragraph", "type-table");
-      cellEl.classList.add(`type-${nextType}`);
-      saveCell(cellEl, true);
-    });
-
-    cellEl.querySelector(".btn-run")?.addEventListener("click", () => saveCell(cellEl, true));
-
-    cellEl.querySelector(".btn-up")?.addEventListener("click", () => {
-      const prev = cellEl.previousElementSibling;
-      if (prev) {
-        cellList.insertBefore(cellEl, prev);
-        commitReorder();
-      }
-    });
-
-    cellEl.querySelector(".btn-down")?.addEventListener("click", () => {
-      const next = cellEl.nextElementSibling;
-      if (next) {
-        cellList.insertBefore(next, cellEl);
-        commitReorder();
-      }
-    });
-
-    cellEl.querySelector(".btn-del")?.addEventListener("click", async () => {
-      const chunkId = cellEl.dataset.chunkId;
-      const t = typingTimers.get(chunkId);
-      if (t) clearTimeout(t);
-      cellEl.remove();
-      renumberCells();
-      await fetch(
-        `/docs/${encodeURIComponent(activeDocId)}/chunks/${encodeURIComponent(chunkId)}`,
-        { method: "DELETE" }
-      );
-    });
-  }
-
-  cellList.querySelectorAll(".nb-cell").forEach(bindCell);
-
-  // Add new cell buttons
-  document.querySelectorAll("[data-add-type]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const blockType = btn.dataset.addType;
-      const chunkId = "blk_" + crypto.randomUUID().replace(/-/g, "").slice(0, 8);
-      const position = cellList.querySelectorAll(".nb-cell").length;
-      const placeholder =
-        blockType === "heading"
-          ? "Section heading..."
-          : blockType === "table"
-          ? "| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |"
-          : "Write here...";
-
-      const article = document.createElement("article");
-      article.className = `nb-cell type-${blockType}`;
-      article.dataset.chunkId = chunkId;
-      article.dataset.position = String(position);
-      article.dataset.version = "0";
-      article.dataset.blockType = blockType;
-      article.innerHTML = `
-        <div class="cell-gutter">
-          <span class="cell-index">[${position + 1}]</span>
-          <span class="cell-dot dot-dirty" title="New cell"></span>
-        </div>
-        <div class="cell-body">
-          <div class="cell-toolbar">
-            <select class="cell-type-select" aria-label="Cell type">
-              <option value="heading" ${blockType === "heading" ? "selected" : ""}>Heading</option>
-              <option value="paragraph" ${blockType === "paragraph" ? "selected" : ""}>Text</option>
-              <option value="table" ${blockType === "table" ? "selected" : ""}>Table</option>
-            </select>
-            <span class="cell-section"></span>
-            <div class="cell-actions">
-              <span class="cell-state-text">New</span>
-              <button class="icon-btn btn-run" type="button" title="Update now (Shift+Enter)">&#9654;</button>
-              <button class="icon-btn btn-up" type="button" title="Move up">&#8593;</button>
-              <button class="icon-btn btn-down" type="button" title="Move down">&#8595;</button>
-              <button class="icon-btn btn-del" type="button" title="Delete cell">&times;</button>
-            </div>
-          </div>
-          <textarea class="cell-input" rows="1" placeholder="${placeholder}"></textarea>
-        </div>
-      `;
-
-      cellList.appendChild(article);
-      bindCell(article);
-      const ta = article.querySelector(".cell-input");
-      ta.focus();
-      article.scrollIntoView({ behavior: "smooth", block: "end" });
-    });
-  });
-
-  // Document Title inline update on Enter or Blur
-  const titleInput = document.getElementById("doc-title-input");
-  if (titleInput) {
-    let lastTitle = titleInput.value.trim();
-    async function saveTitle() {
-      const next = titleInput.value.trim();
-      if (!next || next === lastTitle) return;
-      lastTitle = next;
-      const res = await fetch(`/docs/${encodeURIComponent(activeDocId)}/title`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: next }),
-      });
-      if (res.ok) {
-        document.title = `${next} — Live Notebook`;
-        const opt = docSwitcher?.querySelector(`option[value="${CSS.escape(activeDocId)}"]`);
-        if (opt) opt.textContent = `${next} (${nodeMap.size})`;
-      }
-    }
-    titleInput.addEventListener("blur", saveTitle);
-    titleInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        titleInput.blur();
-      }
-    });
-  }
-
-  // --- MIDDLE PANE: Search & Chunk Results ---
+  // =========================================================================
+  // 8. MIDDLE PANE: SEARCH & CHUNK RESULTS (Preserved)
+  // =========================================================================
   const searchForm = document.getElementById("search-form");
   const searchInput = document.getElementById("search-input");
   const resultsList = document.getElementById("results-list");
   const searchMeta = document.getElementById("search-meta");
 
   const SOURCE_LABELS = {
-    hybrid: "Exact + Meaning",
-    vector: "Meaning",
+    hybrid: "Hybrid",
+    vector: "Vector",
     fts: "Keyword",
     dirty_fallback: "Live Edit",
   };
-
-  function escapeHtml(str) {
-    return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  }
 
   async function runSearch() {
     const query = searchInput.value.trim();
@@ -825,7 +1319,7 @@
     const currentOnly = document.getElementById("search-current-only")?.checked ?? true;
     const topK = Number(document.getElementById("search-top-k")?.value || 5);
 
-    searchMeta.textContent = "Searching…";
+    searchMeta.textContent = "Searching...";
     const res = await fetch("/rag/query", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -845,14 +1339,14 @@
     const totalMs = Math.round((data.flush_ms || 0) + (data.search_ms || 0));
     const extra =
       data.flushed_dirty_chunks > 0
-        ? ` · included ${data.flushed_dirty_chunks} fresh edit${data.flushed_dirty_chunks > 1 ? "s" : ""}`
+        ? ` · flushed ${data.flushed_dirty_chunks}`
         : data.pending_dirty_chunks > 0
-        ? ` · ${data.pending_dirty_chunks} still importing`
+        ? ` · ${data.pending_dirty_chunks} pending`
         : "";
-    searchMeta.textContent = `${data.results.length} matches · ${totalMs}ms${extra}`;
+    searchMeta.textContent = `${data.results.length} results · ${totalMs}ms${extra}`;
 
     if (!data.results.length) {
-      resultsList.innerHTML = `<div class="results-empty">No matching cells found for "${escapeHtml(query)}".</div>`;
+      resultsList.innerHTML = `<div class="results-empty">No matches for "${escapeHtml(query)}".</div>`;
       return;
     }
 
@@ -874,14 +1368,7 @@
           window.location.href = `/?doc_id=${encodeURIComponent(item.doc_id)}`;
           return;
         }
-        // Highlight & jump to cell on the left + focus node & inspector on the right
-        document.querySelectorAll(".nb-cell.is-highlighted").forEach((el) => el.classList.remove("is-highlighted"));
-        const cell = document.querySelector(`.nb-cell[data-chunk-id="${CSS.escape(item.chunk_id)}"]`);
-        if (cell) {
-          cell.classList.add("is-highlighted");
-          cell.scrollIntoView({ behavior: "smooth", block: "center" });
-          setTimeout(() => cell.classList.remove("is-highlighted"), 2200);
-        }
+        highlightCanvasBlock(item.chunk_id);
         selectNode(item.chunk_id, false);
       });
 
@@ -900,4 +1387,4 @@
       runSearch();
     }
   });
-})();
+}

@@ -123,8 +123,10 @@ def _rows_to_markdown_table(rows: list[list[str | None]]) -> str | None:
 
 def _pick_suggested_title(blocks: list[ParsedBlock], metadata_title: str | None) -> str | None:
     for b in blocks:
-        if b.block_type == "heading" and 1 <= len(b.content) <= 120:
-            return b.content
+        if b.block_type == "heading":
+            clean = re.sub(r"^#{1,6}\s+", "", b.content).strip()
+            if 1 <= len(clean) <= 120:
+                return clean
     if metadata_title and metadata_title.strip():
         return metadata_title.strip()[:120]
     return None
@@ -252,7 +254,13 @@ class PDFParser:
                     )
 
                     if is_heading:
-                        page_items.append((bbox[1], bbox[0], ParsedBlock("heading", text)))
+                        if max_size >= body_size * 1.45:
+                            prefix = "# "
+                        elif max_size >= body_size * 1.15:
+                            prefix = "## "
+                        else:
+                            prefix = "### "
+                        page_items.append((bbox[1], bbox[0], ParsedBlock("heading", f"{prefix}{text}")))
                     else:
                         for idx, piece in enumerate(_split_paragraph(text, max_words)):
                             page_items.append((bbox[1] + idx * 0.001, bbox[0], ParsedBlock("paragraph", piece)))
@@ -281,7 +289,13 @@ class DocxParser:
                     continue
                 style_name = (para.style.name or "").lower() if para.style else ""
                 if style_name.startswith("heading") or style_name in {"title", "subtitle"}:
-                    blocks.append(ParsedBlock("heading", text))
+                    if style_name == "title" or style_name.startswith("heading 1"):
+                        prefix = "# "
+                    elif style_name == "subtitle" or style_name.startswith("heading 2"):
+                        prefix = "## "
+                    else:
+                        prefix = "### "
+                    blocks.append(ParsedBlock("heading", f"{prefix}{text}"))
                 else:
                     for piece in _split_paragraph(text, max_words):
                         blocks.append(ParsedBlock("paragraph", piece))
@@ -354,11 +368,12 @@ class MarkdownParser:
                 flush_table()
                 continue
 
-            heading_match = re.match(r"^#{1,6}\s+(.+?)\s*#*$", stripped)
+            heading_match = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", stripped)
             if heading_match:
                 flush_para()
                 flush_table()
-                blocks.append(ParsedBlock("heading", heading_match.group(1).strip()))
+                level = min(3, len(heading_match.group(1)))
+                blocks.append(ParsedBlock("heading", f"{'#' * level} {heading_match.group(2).strip()}"))
                 continue
 
             if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
@@ -392,7 +407,8 @@ class PlainTextParser:
                 continue
             # Setext-style underlined heading (e.g. Title\n====)
             if len(lines) == 2 and set(lines[1]) <= {"=", "-"} and len(lines[1]) >= 3:
-                blocks.append(ParsedBlock("heading", lines[0]))
+                prefix = "# " if lines[1][0] == "=" else "## "
+                blocks.append(ParsedBlock("heading", f"{prefix}{lines[0]}"))
                 continue
             merged = _rejoin_wrapped_lines(lines)
             if merged:

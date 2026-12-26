@@ -40,6 +40,35 @@ def _cosine_distance(a: list[float], b: list[float]) -> float:
     return round(1.0 - cos_sim, 6)
 
 
+_HEADING_PREFIX_RE = re.compile(r"^(#{1,6})\s+")
+_MD_BOLD_ITALIC_RE = re.compile(r"\*\*\*(.+?)\*\*\*")
+_MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
+
+
+def _parse_heading(content: str) -> tuple[int, str]:
+    """Returns (level 1..3, plain heading title). Legacy unprefixed headings default to H2."""
+    stripped = content.strip()
+    match = _HEADING_PREFIX_RE.match(stripped)
+    if match:
+        return min(3, len(match.group(1))), stripped[match.end() :].strip()
+    return 2, stripped
+
+
+def _strip_markdown(text: str) -> str:
+    """Strips heading '#' prefixes and inline bold/italic markers for clean hashing & embedding."""
+    cleaned = _HEADING_PREFIX_RE.sub("", text.strip())
+    cleaned = _MD_BOLD_ITALIC_RE.sub(r"\1", cleaned)
+    cleaned = _MD_BOLD_RE.sub(r"\1", cleaned)
+    cleaned = _MD_ITALIC_RE.sub(r"\1", cleaned)
+    return cleaned
+
+
+def _preview(text: str, limit: int = 120) -> str:
+    compact = " ".join(_strip_markdown(text).split())
+    return compact if len(compact) <= limit else compact[: limit - 1] + "…"
+
+
 def _preview(text: str, limit: int = 120) -> str:
     compact = " ".join(text.split())
     return compact if len(compact) <= limit else compact[: limit - 1] + "…"
@@ -64,7 +93,7 @@ class ChunkEmbedTarget:
     @property
     def embed_payload(self) -> str:
         prefix = f"{self.doc_title} > {self.heading_path}" if self.heading_path else self.doc_title
-        return f"{prefix}\n\n{self.content}"
+        return f"{prefix}\n\n{_strip_markdown(self.content)}"
 
     @property
     def payload_hash(self) -> str:
@@ -232,15 +261,17 @@ class SQLiteRAGStore:
 
             chunk_ids: list[str] = []
             rows_to_insert: list[tuple] = []
-            current_heading = ""
+            heading_stack: list[tuple[int, str]] = []
 
             for position, (block_type, content) in enumerate(blocks):
                 chunk_id = f"blk_{uuid.uuid4().hex[:8]}"
                 if block_type == "heading":
-                    current_heading = content.strip()
-                    heading_path = current_heading
-                else:
-                    heading_path = current_heading
+                    level, title_text = _parse_heading(content)
+                    while heading_stack and heading_stack[-1][0] >= level:
+                        heading_stack.pop()
+                    if title_text:
+                        heading_stack.append((level, title_text))
+                heading_path = " > ".join(t for _, t in heading_stack)
 
                 chunk_ids.append(chunk_id)
                 rows_to_insert.append(
@@ -347,7 +378,7 @@ class SQLiteRAGStore:
 
         nodes: list[GraphNodeSummary] = []
         structural_edges: list[StructuralEdge] = []
-        current_heading_id: str | None = None
+        heading_stack: list[tuple[int, str]] = []  # (level, chunk_id)
 
         for i, r in enumerate(rows):
             cid = r["chunk_id"]
@@ -355,19 +386,13 @@ class SQLiteRAGStore:
             next_id = rows[i + 1]["chunk_id"] if i + 1 < len(rows) else None
 
             if r["block_type"] == "heading":
-                parent_id = None
-                current_heading_id = cid
+                level, _ = _parse_heading(r["content"])
+                while heading_stack and heading_stack[-1][0] >= level:
+                    heading_stack.pop()
+                parent_id = heading_stack[-1][1] if heading_stack else None
+                heading_stack.append((level, cid))
             else:
-                parent_id = current_heading_id
-
-            if parent_id is not None:
-                structural_edges.append(
-                    StructuralEdge(source_id=parent_id, target_id=cid, relation="parent")
-                )
-            if next_id is not None:
-                structural_edges.append(
-                    StructuralEdge(source_id=cid, target_id=next_id, relation="next")
-                )
+                parent_id = heading_stack[-1][1] if heading_stack else None
 
             is_synced = r["embedded_version"] >= r["text_version"] and r["embedded_version"] > 0
             nodes.append(
@@ -501,15 +526,18 @@ class SQLiteRAGStore:
             (doc_id,),
         ).fetchall()
 
-        current_heading = ""
+        heading_stack: list[tuple[int, str]] = []
         changed_child_ids: list[str] = []
 
         for r in rows:
             if r["block_type"] == "heading":
-                current_heading = r["content"].strip()
-                new_path = current_heading
-            else:
-                new_path = current_heading
+                level, title_text = _parse_heading(r["content"])
+                while heading_stack and heading_stack[-1][0] >= level:
+                    heading_stack.pop()
+                if title_text:
+                    heading_stack.append((level, title_text))
+
+            new_path = " > ".join(t for _, t in heading_stack)
 
             if new_path != r["heading_path"]:
                 conn.execute(

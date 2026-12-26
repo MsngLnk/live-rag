@@ -21,6 +21,7 @@ Conventional Retrieval-Augmented Generation (RAG) pipelines treat document index
    * [Millisecond-Scale Colocated Latency](#millisecond-scale-colocated-latency)
    * [Prototype Scope & Impact of Richer Ingestion Pipelines](#prototype-scope--impact-of-richer-ingestion-pipelines)
 6. [Open Questions: External Database Drivers & Cloud Deployment](#6-open-questions-external-database-drivers--cloud-deployment)
+7. [Contributing & Connect](#contributing--connect)
 
 ---
 

@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
-import pymupdf  # pymupdf
+import pymupdf  
 from docx import Document as DocxDocument
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from statistics import median
 
 from app.exceptions import EmptyDocumentError, UnsupportedFileTypeError
 
@@ -24,6 +25,14 @@ _PAGE_NUM_RE = re.compile(
 )
 _NUMBERED_HEADING_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?|section\s+\d+|chapter\s+\d+)\s+\S", re.IGNORECASE)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_TERMINAL_PUNCT_RE = re.compile(r'[.!?…]["\'\u201d\u2019)\]]*$')
+_BULLET_ITEM_RE = re.compile(r"^[•▪◦‣●○\-*]\s+")
+_ORDERED_ITEM_RE = re.compile(r"^(?:\d+[.)]|[a-zA-Z][.)])\s+")
+_CALLOUT_LABEL_RE = re.compile(
+    r"^(?:design\s+)?(?:note|tip|warning|caution|important|example|summary)\s*:",
+    re.IGNORECASE,
+)
+_DIGIT_NORM_RE = re.compile(r"\d+")
 
 
 @dataclass(slots=True)
@@ -144,13 +153,35 @@ def _box_inside_any(bbox: tuple[float, float, float, float], table_boxes: list[t
 # --- Format Parsers ---
 
 
+@dataclass(slots=True)
+class _PdfLine:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    size: float
+    is_bold: bool
+    starts_bold_label: bool
+    text: str
+    kind: Literal["heading", "body"]
+
+    @property
+    def height(self) -> float:
+        return max(self.y1 - self.y0, self.size)
+
+
 class PDFParser:
+    @staticmethod
+    def _norm_edge_text(text: str) -> str:
+        # Normalizes page numbers inside running headers/footers (e.g. "Title | 2" -> "Title | #")
+        return _DIGIT_NORM_RE.sub("#", " ".join(text.split())).lower()
+
     def parse(self, data: bytes, filename: str, max_words: int = 350) -> ParsedDocument:
         with pymupdf.open(stream=data, filetype="pdf") as doc:
             metadata_title = (doc.metadata or {}).get("title")
             page_count = len(doc)
 
-            # Pass 1: estimate body font size and detect running headers/footers (3+ pages)
+            # Pass 1: estimate body font size and detect running headers/footers in top/bottom 12% bands
             size_weights: Counter[float] = Counter()
             edge_line_counts: Counter[str] = Counter()
             page_dicts: list[dict] = []
@@ -158,8 +189,11 @@ class PDFParser:
             for page in doc:
                 pdict = page.get_text("dict")
                 page_dicts.append(pdict)
+                page_h = float(page.rect.height) or 792.0
+                top_band = page_h * 0.12
+                bottom_band = page_h * 0.88
 
-                page_lines: list[tuple[float, str]] = []
+                seen_edge_on_page: set[str] = set()
                 for blk in pdict.get("blocks", []):
                     if blk.get("type") != 0:
                         continue
@@ -168,27 +202,29 @@ class PDFParser:
                         text = "".join(s.get("text", "") for s in spans).strip()
                         if not text:
                             continue
-                        page_lines.append((line["bbox"][1], text))
+                        ly0, ly1 = float(line["bbox"][1]), float(line["bbox"][3])
+                        if page_count >= 2 and (ly0 <= top_band or ly1 >= bottom_band):
+                            seen_edge_on_page.add(self._norm_edge_text(text))
                         for s in spans:
                             stext = s.get("text", "").strip()
                             if stext:
                                 size_weights[round(float(s.get("size", 11.0)), 1)] += len(stext)
 
-                if page_count >= 3 and page_lines:
-                    page_lines.sort(key=lambda item: item[0])
-                    candidates = {t for _, t in page_lines[:2] + page_lines[-2:]}
-                    for cand in candidates:
-                        edge_line_counts[cand] += 1
+                for norm_text in seen_edge_on_page:
+                    edge_line_counts[norm_text] += 1
 
             body_size = size_weights.most_common(1)[0][0] if size_weights else 11.0
-            repeated_edges = {
-                text for text, count in edge_line_counts.items() if count >= 3
-            }
+            repeated_edges = {text for text, count in edge_line_counts.items() if count >= 2}
 
-            # Pass 2: extract tables + headings + paragraphs in vertical reading order
-            blocks: list[ParsedBlock] = []
+            # Pass 2: extract tables + visual lines, then merge lines into true paragraphs/headings/lists
+            merged_blocks: list[ParsedBlock] = []
+
             for page, pdict in zip(doc, page_dicts):
-                page_items: list[tuple[float, float, ParsedBlock]] = []
+                page_h = float(page.rect.height) or 792.0
+                top_band = page_h * 0.12
+                bottom_band = page_h * 0.88
+
+                table_items: list[tuple[float, ParsedBlock]] = []
                 table_boxes: list[tuple[float, float, float, float]] = []
 
                 try:
@@ -197,83 +233,241 @@ class PDFParser:
                         md_table = _rows_to_markdown_table(tbl.extract())
                         if md_table:
                             table_boxes.append(tbl.bbox)
-                            page_items.append(
-                                (tbl.bbox[1], tbl.bbox[0], ParsedBlock("table", md_table))
-                            )
+                            table_items.append((float(tbl.bbox[1]), ParsedBlock("table", md_table)))
                 except Exception:
-                    # Gracefully continue with text extraction if table detection fails on a page
                     pass
 
+                lines: list[_PdfLine] = []
                 for blk in pdict.get("blocks", []):
                     if blk.get("type") != 0:
                         continue
-                    bbox = tuple(blk["bbox"])
-                    if _box_inside_any(bbox, table_boxes):
-                        continue
-
-                    raw_lines: list[str] = []
-                    max_size = 0.0
-                    bold_chars = 0
-                    total_chars = 0
-
                     for line in blk.get("lines", []):
+                        lbbox = tuple(float(v) for v in line["bbox"])
+                        if _box_inside_any(lbbox, table_boxes):
+                            continue
+
                         spans = line.get("spans", [])
-                        line_text = "".join(s.get("text", "") for s in spans).strip()
-                        if not line_text:
+                        text = " ".join("".join(s.get("text", "") for s in spans).split())
+                        if not text or _PAGE_NUM_RE.match(text):
                             continue
-                        if line_text in repeated_edges or _PAGE_NUM_RE.match(line_text):
+                        if (
+                            (lbbox[1] <= top_band or lbbox[3] >= bottom_band)
+                            and self._norm_edge_text(text) in repeated_edges
+                        ):
                             continue
-                        raw_lines.append(line_text)
+
+                        max_size = 0.0
+                        bold_chars = 0
+                        total_chars = 0
+                        first_span_bold = False
+                        first_seen = False
+
                         for s in spans:
                             stext = s.get("text", "").strip()
                             if not stext:
                                 continue
                             sz = float(s.get("size", body_size))
+                            is_span_bold = bool(int(s.get("flags", 0)) & 16)
+                            if not first_seen:
+                                first_span_bold = is_span_bold
+                                first_seen = True
                             max_size = max(max_size, sz)
                             total_chars += len(stext)
-                            if int(s.get("flags", 0)) & 16:  # PyMuPDF bold bit
+                            if is_span_bold:
                                 bold_chars += len(stext)
 
-                    text = _rejoin_wrapped_lines(raw_lines)
-                    if not text:
-                        continue
-
-                    words = text.split()
-                    is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.7
-                    is_heading = (
-                        len(words) <= 20
-                        and len(text) <= 180
-                        and (
-                            max_size >= body_size * 1.15
-                            or (
-                                is_bold
-                                and max_size >= body_size * 0.98
-                                and (not text.endswith(".") or bool(_NUMBERED_HEADING_RE.match(text)))
+                        is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.7
+                        starts_bold_label = first_span_bold and not is_bold and ":" in text[:40]
+                        words = text.split()
+                        is_heading = (
+                            len(words) <= 18
+                            and len(text) <= 160
+                            and not _BULLET_ITEM_RE.match(text)
+                            and not _CALLOUT_LABEL_RE.match(text)
+                            and (
+                                max_size >= body_size * 1.15
+                                or (
+                                    is_bold
+                                    and max_size >= body_size * 0.98
+                                    and (not text.endswith(".") or bool(_NUMBERED_HEADING_RE.match(text)))
+                                )
                             )
                         )
+
+                        lines.append(
+                            _PdfLine(
+                                x0=lbbox[0],
+                                y0=lbbox[1],
+                                x1=lbbox[2],
+                                y1=lbbox[3],
+                                size=max_size or body_size,
+                                is_bold=is_bold,
+                                starts_bold_label=starts_bold_label,
+                                text=text,
+                                kind="heading" if is_heading else "body",
+                            )
+                        )
+
+                page_blocks = self._group_page_lines(lines, body_size, table_items)
+
+                # Stitch cross-page mid-sentence paragraph continuations
+                if (
+                    merged_blocks
+                    and page_blocks
+                    and merged_blocks[-1].block_type == "paragraph"
+                    and page_blocks[0].block_type == "paragraph"
+                    and not _TERMINAL_PUNCT_RE.search(merged_blocks[-1].content)
+                    and not merged_blocks[-1].content.startswith("- ")
+                    and not page_blocks[0].content.startswith("- ")
+                    and page_blocks[0].content[:1].islower()
+                ):
+                    merged_blocks[-1] = ParsedBlock(
+                        "paragraph",
+                        _rejoin_wrapped_lines([merged_blocks[-1].content, page_blocks[0].content]),
                     )
+                    merged_blocks.extend(page_blocks[1:])
+                else:
+                    merged_blocks.extend(page_blocks)
 
-                    if is_heading:
-                        if max_size >= body_size * 1.45:
-                            prefix = "# "
-                        elif max_size >= body_size * 1.15:
-                            prefix = "## "
-                        else:
-                            prefix = "### "
-                        page_items.append((bbox[1], bbox[0], ParsedBlock("heading", f"{prefix}{text}")))
-                    else:
-                        for idx, piece in enumerate(_split_paragraph(text, max_words)):
-                            page_items.append((bbox[1] + idx * 0.001, bbox[0], ParsedBlock("paragraph", piece)))
-
-                page_items.sort(key=lambda item: (item[0], item[1]))
-                blocks.extend(item[2] for item in page_items)
+            # Apply token-safe 350-word splitting only after full paragraphs are reconstructed
+            final_blocks: list[ParsedBlock] = []
+            for blk in merged_blocks:
+                if blk.block_type == "paragraph" and not blk.content.startswith("- "):
+                    for piece in _split_paragraph(blk.content, max_words):
+                        final_blocks.append(ParsedBlock("paragraph", piece))
+                else:
+                    final_blocks.append(blk)
 
         return ParsedDocument(
-            suggested_title=_pick_suggested_title(blocks, metadata_title),
-            blocks=blocks,
+            suggested_title=_pick_suggested_title(final_blocks, metadata_title),
+            blocks=final_blocks,
         )
 
+    def _group_page_lines(
+        self,
+        lines: list[_PdfLine],
+        body_size: float,
+        table_items: list[tuple[float, ParsedBlock]],
+    ) -> list[ParsedBlock]:
+        if not lines and not table_items:
+            return []
 
+        # Measure typical intra-paragraph line gap dynamically from wrapped lines
+        intra_gaps: list[float] = []
+        body_x1s: list[float] = []
+        for i, ln in enumerate(lines):
+            if ln.kind == "body":
+                body_x1s.append(ln.x1)
+            if i == 0:
+                continue
+            prev = lines[i - 1]
+            if prev.kind == "body" and ln.kind == "body" and abs(ln.size - prev.size) <= 1.0:
+                gap = ln.y0 - prev.y1
+                if 0.0 <= gap <= body_size * 1.5 and not _TERMINAL_PUNCT_RE.search(prev.text):
+                    intra_gaps.append(gap)
+
+        typical_gap = median(intra_gaps) if intra_gaps else body_size * 0.45
+        body_x1s.sort()
+        body_right_edge = body_x1s[int(len(body_x1s) * 0.85)] if body_x1s else 500.0
+
+        grouped: list[tuple[float, ParsedBlock]] = []
+        cur_lines: list[_PdfLine] = []
+
+        def flush_current() -> None:
+            if not cur_lines:
+                return
+            first = cur_lines[0]
+            if first.kind == "heading":
+                text = _rejoin_wrapped_lines([ln.text for ln in cur_lines])
+                if first.size >= body_size * 1.45:
+                    prefix = "# "
+                elif first.size >= body_size * 1.15:
+                    prefix = "## "
+                else:
+                    prefix = "### "
+                grouped.append((first.y0, ParsedBlock("heading", f"{prefix}{text}")))
+            else:
+                text = _rejoin_wrapped_lines([ln.text for ln in cur_lines])
+                if _BULLET_ITEM_RE.match(text):
+                    text = "- " + _BULLET_ITEM_RE.sub("", text, count=1)
+                grouped.append((first.y0, ParsedBlock("paragraph", text)))
+            cur_lines.clear()
+
+        for ln in lines:
+            if not cur_lines:
+                cur_lines.append(ln)
+                continue
+
+            prev = cur_lines[-1]
+            gap = ln.y0 - prev.y1
+            line_h = max(prev.height, ln.height)
+
+            if prev.kind == "heading" and ln.kind == "heading":
+                same_heading = (
+                    abs(ln.size - prev.size) <= 1.0
+                    and ln.is_bold == prev.is_bold
+                    and -2.0 <= gap <= line_h * 0.95
+                )
+                if same_heading:
+                    cur_lines.append(ln)
+                    continue
+                flush_current()
+                cur_lines.append(ln)
+                continue
+
+            if prev.kind != "body" or ln.kind != "body":
+                flush_current()
+                cur_lines.append(ln)
+                continue
+
+            # Decide whether two consecutive body lines belong to the same paragraph
+            is_new_list_item = bool(_BULLET_ITEM_RE.match(ln.text) or _ORDERED_ITEM_RE.match(ln.text))
+            is_callout_start = bool(_CALLOUT_LABEL_RE.match(ln.text) or ln.starts_bold_label)
+            same_size = abs(ln.size - prev.size) <= 1.2
+            same_column = abs(ln.x0 - prev.x0) <= 32.0
+            prev_mid_sentence = not _TERMINAL_PUNCT_RE.search(prev.text)
+            within_wrap_gap = -line_h * 0.35 <= gap <= max(typical_gap * 1.85, body_size * 1.35)
+            within_tight_gap = -line_h * 0.35 <= gap <= typical_gap * 1.30 + 1.5
+            prev_filled_line = prev.x1 >= body_right_edge - max(body_size * 5.0, 55.0)
+            no_new_indent = (ln.x0 - prev.x0) <= 10.0
+
+            should_merge = (
+                same_size
+                and same_column
+                and not is_new_list_item
+                and not is_callout_start
+                and (
+                    (prev_mid_sentence and within_wrap_gap)
+                    or (within_tight_gap and prev_filled_line and no_new_indent)
+                )
+            )
+
+            if should_merge:
+                cur_lines.append(ln)
+            else:
+                flush_current()
+                cur_lines.append(ln)
+
+        flush_current()
+
+        # Interleave tables in vertical reading order, then merge adjacent bullet items into one list block
+        combined = sorted(grouped + table_items, key=lambda item: item[0])
+        result: list[ParsedBlock] = []
+        for _, blk in combined:
+            if (
+                result
+                and result[-1].block_type == "paragraph"
+                and blk.block_type == "paragraph"
+                and result[-1].content.startswith("- ")
+                and blk.content.startswith("- ")
+            ):
+                result[-1] = ParsedBlock("paragraph", f"{result[-1].content}\n{blk.content}")
+            else:
+                result.append(blk)
+
+        return result
+    
+    
 class DocxParser:
     def parse(self, data: bytes, filename: str, max_words: int = 350) -> ParsedDocument:
         doc = DocxDocument(io.BytesIO(data))

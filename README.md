@@ -1,4 +1,14 @@
+---
+
 # Live RAG: Incremental Chunk-Level Re-Embedding and Real-Time Semantic State Propagation
+
+<img width="2688" height="1512" alt="Live-RAG-diagram" src="https://github.com/user-attachments/assets/d157a258-4385-4ef1-88b2-13ccd768c291" />
+
+---
+
+**Watch the live demo video: [Demo Video](https://www.linkedin.com/posts/benji-ca%C3%B1ones_aiengineering-rag-ugcPost-7542529789711237120-YGiX/?utm_source=share&utm_medium=member_desktop&rcm=ACoAAEn7svEBJ2WWGXyCGJyga7Q1CW-gfTlSC9w)**
+
+---
 
 ## Abstract
 

@@ -191,3 +191,12 @@ Colocating relational state, vector storage (`sqlite-vec`), embedding inference,
 4. **Distributed Coalescing & Multi-Node SSE Fan-Out:** In a multi-replica cloud deployment, an in-process debounce map and local SSE subscriber registry no longer share state across instances. Preserving coalesced single-chunk updates and ordered `event_seq` delivery requires external coordination (such as distributed key-level debouncing and a pub/sub broker like Redis Streams or NATS)—introducing additional hops along the exact live path that currently operates in milliseconds.
 
 Evaluating these four trade-offs—comparing embedded `sqlite-vec` against remote `pgvector` and split Postgres + external vector-DB topologies under identical edit traces—remains the primary direction for future work.
+
+---
+
+## Contributing & Connect
+
+This project is **open source** and **open for contributions**—feel free to open an issue or submit a pull request.
+
+- **Email:** [benjicanones6@gmail.com](mailto:benjicanones6@gmail.com)
+- **LinkedIn:** [linkedin.com/in/benji-cañones](https://www.linkedin.com/in/benji-cañones)

@@ -9,7 +9,7 @@ from typing import Any
 
 @dataclass(slots=True, eq=False)
 class Subscriber:
-    queue: asyncio.Queue[dict[str, Any]]
+    queue: asyncio.Queue[dict[str, Any] | None]
     doc_id: str | None = None
 
 
@@ -18,6 +18,7 @@ class GraphEventBus:
         self._max_queue_size = max_queue_size
         self._subscribers: set[Subscriber] = set()
         self._seq: int = 0
+        self._closed = False
 
     @property
     def current_seq(self) -> int:
@@ -26,10 +27,31 @@ class GraphEventBus:
     def subscribe(self, doc_id: str | None = None) -> Subscriber:
         sub = Subscriber(queue=asyncio.Queue(maxsize=self._max_queue_size), doc_id=doc_id)
         self._subscribers.add(sub)
+        
+        if self._closed:
+            sub.queue.put_nowait(None)
+        
         return sub
 
     def unsubscribe(self, sub: Subscriber) -> None:
         self._subscribers.discard(sub)
+        
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        """Signals all open SSE streams to terminate immediately on server shutdown."""
+        self._closed = True
+        for sub in list(self._subscribers):
+            try:
+                sub.queue.put_nowait(None)
+            except asyncio.QueueFull:
+                try:
+                    sub.queue.get_nowait()
+                    sub.queue.put_nowait(None)
+                except asyncio.QueueEmpty:
+                    pass
 
     def publish(self, event_type: str, doc_id: str | None, data: dict[str, Any]) -> int:
         """Non-blocking fan-out to all matching SSE subscribers."""

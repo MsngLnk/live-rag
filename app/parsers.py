@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
-import fitz  # pymupdf
+import pymupdf  # pymupdf
 from docx import Document as DocxDocument
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
@@ -144,7 +144,7 @@ def _box_inside_any(bbox: tuple[float, float, float, float], table_boxes: list[t
 
 class PDFParser:
     def parse(self, data: bytes, filename: str, max_words: int = 350) -> ParsedDocument:
-        with fitz.open(stream=data, filetype="pdf") as doc:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
             metadata_title = (doc.metadata or {}).get("title")
             page_count = len(doc)
 

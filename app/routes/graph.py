@@ -52,7 +52,7 @@ async def stream_events(
         try:
             # Initial handshake comment confirms stream is open
             yield f": connected seq={event_bus.current_seq}\n\n"
-            while True:
+            while not event_bus.is_closed:
                 if await request.is_disconnected():
                     break
                 try:
@@ -60,8 +60,12 @@ async def stream_events(
                         sub.queue.get(),
                         timeout=settings.sse_heartbeat_seconds,
                     )
+                    if envelope is None:
+                        break
                     yield event_bus.format_sse(envelope)
                 except asyncio.TimeoutError:
+                    if event_bus.is_closed:
+                        break
                     yield ": keepalive\n\n"
         finally:
             event_bus.unsubscribe(sub)

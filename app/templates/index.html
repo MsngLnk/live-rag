@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% if active_doc %}{{ active_doc.title }} — {% endif %}Live Notebook</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://unpkg.com/force-graph"></script>
+</head>
+<body>
+  <!-- Compact Notebook Top Bar (replaces left sidebar) -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">Live Notebook</span>
+
+      <select id="doc-switcher" class="doc-select" aria-label="Switch document">
+        {% if not documents %}
+          <option value="">No documents yet</option>
+        {% endif %}
+        {% for d in documents %}
+          <option value="{{ d.doc_id }}" {% if active_doc and d.doc_id == active_doc.doc_id %}selected{% endif %}>
+            {{ d.title }} ({{ d.total_chunks }})
+          </option>
+        {% endfor %}
+      </select>
+
+      <button id="btn-new-doc" class="btn btn-ghost" type="button">+ New</button>
+
+      <label class="btn btn-ghost upload-label">
+        Upload
+        <input id="file-upload" type="file" accept=".pdf,.docx,.md,.markdown,.txt" hidden />
+      </label>
+    </div>
+
+    <div class="topbar-center">
+      {% if active_doc %}
+        <input
+          id="doc-title-input"
+          class="doc-title-input"
+          type="text"
+          value="{{ active_doc.title }}"
+          placeholder="Document title..."
+          aria-label="Document title"
+        />
+      {% endif %}
+    </div>
+  </header>
+
+  {% if not active_doc %}
+    <!-- Empty Workspace State -->
+    <main class="empty-workspace">
+      <div class="empty-card">
+        <h1>Start a live notebook</h1>
+        <p>Write notes cell by cell, or drop in a PDF, Word doc, Markdown, or text file. Every edit updates instantly.</p>
+        <div class="empty-actions">
+          <button id="empty-new-doc" class="btn btn-primary" type="button">New Notebook</button>
+          <label class="btn btn-ghost upload-label">
+            Upload File
+            <input id="empty-file-upload" type="file" accept=".pdf,.docx,.md,.markdown,.txt" hidden />
+          </label>
+        </div>
+      </div>
+    </main>
+  {% else %}
+    <!-- 3-Pane Workspace: Left = Notebook Cells | Middle = Chunk Results | Right = Graph -->
+    <main class="workspace">
+      <!-- LEFT PANE: Jupyter-style Document Cells -->
+      <section class="pane pane-editor" aria-label="Document cells">
+        <div class="pane-header">
+          <span class="pane-title">Cells</span>
+          <span class="pane-hint">Shift + Enter to update immediately</span>
+        </div>
+
+        <div id="cell-list" class="cell-list">
+          {% for c in chunks %}
+            {% set is_synced = c.embedded_version >= c.text_version and c.embedded_version > 0 %}
+            <article
+              class="nb-cell type-{{ c.block_type }}"
+              data-chunk-id="{{ c.chunk_id }}"
+              data-position="{{ c.position }}"
+              data-version="{{ c.text_version }}"
+              data-block-type="{{ c.block_type }}"
+            >
+              <div class="cell-gutter">
+                <span class="cell-index">[{{ loop.index }}]</span>
+                <span
+                  class="cell-dot {{ 'dot-synced' if is_synced else 'dot-dirty' }}"
+                  title="{{ 'Saved' if is_synced else 'Updating...' }}"
+                ></span>
+              </div>
+
+              <div class="cell-body">
+                <div class="cell-toolbar">
+                  <select class="cell-type-select" aria-label="Cell type">
+                    <option value="heading" {% if c.block_type == 'heading' %}selected{% endif %}>Heading</option>
+                    <option value="paragraph" {% if c.block_type == 'paragraph' %}selected{% endif %}>Text</option>
+                    <option value="table" {% if c.block_type == 'table' %}selected{% endif %}>Table</option>
+                  </select>
+
+                  {% if c.heading_path and c.block_type != 'heading' %}
+                    <span class="cell-section">{{ c.heading_path }}</span>
+                  {% else %}
+                    <span class="cell-section"></span>
+                  {% endif %}
+
+                  <div class="cell-actions">
+                    <span class="cell-state-text">{{ 'Saved' if is_synced else 'Pending' }}</span>
+                    <button class="icon-btn btn-run" type="button" title="Update now (Shift+Enter)">&#9654;</button>
+                    <button class="icon-btn btn-up" type="button" title="Move up">&#8593;</button>
+                    <button class="icon-btn btn-down" type="button" title="Move down">&#8595;</button>
+                    <button class="icon-btn btn-del" type="button" title="Delete cell">&times;</button>
+                  </div>
+                </div>
+
+                <textarea
+                  class="cell-input"
+                  rows="1"
+                  spellcheck="true"
+                  placeholder="Write here..."
+                >{{ c.content }}</textarea>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+
+        <div class="add-cell-bar">
+          <button class="btn btn-cell-add" data-add-type="heading" type="button">+ Heading</button>
+          <button class="btn btn-cell-add" data-add-type="paragraph" type="button">+ Text</button>
+          <button class="btn btn-cell-add" data-add-type="table" type="button">+ Table</button>
+        </div>
+      </section>
+
+      <!-- MIDDLE PANE: Search & Matching Chunks -->
+      <section class="pane pane-results" aria-label="Search results">
+        <div class="pane-header">
+          <span class="pane-title">Search</span>
+          <span id="search-meta" class="pane-hint"></span>
+        </div>
+
+        <form id="search-form" class="search-box">
+          <textarea
+            id="search-input"
+            class="search-input"
+            rows="2"
+            placeholder="Ask a question or search your notes..."
+          ></textarea>
+          <div class="search-controls">
+            <label class="checkbox-label">
+              <input id="search-current-only" type="checkbox" checked />
+              This document only
+            </label>
+            <div class="search-controls-right">
+              <select id="search-top-k" class="mini-select" aria-label="Result count">
+                <option value="3">Top 3</option>
+                <option value="5" selected>Top 5</option>
+                <option value="10">Top 10</option>
+              </select>
+              <button class="btn btn-primary" type="submit">Search</button>
+            </div>
+          </div>
+        </form>
+
+        <div id="results-list" class="results-list">
+          <div class="results-empty">
+            Type a question above to find matching cells. Even edits you made a split second ago will show up immediately.
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT PANE: Real-Time Neural/Neighbor Graph + Qdrant-Style Inspector -->
+      <section class="pane pane-graph" aria-label="Live connection graph">
+        <div class="pane-header">
+          <div class="graph-header-left">
+            <span class="pane-title">Graph</span>
+            <div class="segmented" role="group" aria-label="Connection view">
+              <button id="mode-semantic" class="seg-btn active" type="button">Related</button>
+              <button id="mode-structure" class="seg-btn" type="button">Outline</button>
+            </div>
+          </div>
+          <div class="graph-header-right">
+            <button id="btn-fit-graph" class="btn btn-ghost btn-xs" type="button">Fit</button>
+          </div>
+        </div>
+
+        <div id="graph-stage" class="graph-stage">
+          <div id="graph-canvas" class="graph-canvas"></div>
+          <div class="graph-legend">
+            <span><i class="swatch swatch-heading"></i>Heading</span>
+            <span><i class="swatch swatch-paragraph"></i>Text</span>
+            <span><i class="swatch swatch-table"></i>Table</span>
+            <span><i class="swatch swatch-active"></i>Updating</span>
+          </div>
+        </div>
+
+        <!-- Collapsible Qdrant-Style Node Data Panel -->
+        <aside id="inspector-drawer" class="inspector-drawer hidden" aria-label="Selected node details">
+          <div class="inspector-header">
+            <span id="inspector-title" class="inspector-title">Point</span>
+            <div class="inspector-actions">
+              <button id="btn-copy-json" class="btn btn-ghost btn-xs" type="button">Copy JSON</button>
+              <button id="btn-close-inspector" class="icon-btn" type="button" title="Close">&times;</button>
+            </div>
+          </div>
+          <pre id="inspector-json" class="inspector-json"></pre>
+        </aside>
+
+        <!-- Quiet Live Activity Footer -->
+        <footer id="activity-bar" class="activity-bar">
+          <span id="activity-text">Listening for live changes…</span>
+        </footer>
+      </section>
+    </main>
+  {% endif %}
+
+  <!-- New Document Modal -->
+  <dialog id="new-doc-modal" class="modal">
+    <form id="new-doc-form" method="dialog" class="modal-card">
+      <h2>New Notebook</h2>
+      <input id="new-doc-title" class="modal-input" type="text" placeholder="Notebook title (e.g. Architecture Notes)" required />
+      <div class="modal-actions">
+        <button id="cancel-new-doc" class="btn btn-ghost" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script id="initial-state" type="application/json">{{ initial_state_json | safe }}</script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
